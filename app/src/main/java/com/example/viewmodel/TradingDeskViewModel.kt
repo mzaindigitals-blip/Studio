@@ -23,6 +23,7 @@ import com.example.model.TradingSignal
 import com.example.model.calculateTradeStats
 import com.example.model.classifyDayBucket
 import com.example.model.formatPnlPercent
+import com.example.service.SignalAlertDispatcher
 import com.example.ui.theme.DeskThemeId
 import com.example.util.ShareCardType
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -88,6 +89,8 @@ data class TradingDeskUiState(
     val deviceId: String = "",
     val memberName: String = "Trader",
     val memberAccessStatus: MemberAccessStatus = MemberAccessStatus.ACTIVE,
+    val memberExpiresAtMillis: Long = 0L,
+    val ecoModeEnabled: Boolean = false,
     val deskConfig: DeskConfig = DeskConfig(),
     val teamMembers: List<TeamMember> = emptyList(),
     val isLoadingMembers: Boolean = false,
@@ -166,7 +169,8 @@ class TradingDeskViewModel(
 
     private data class StreamSourceKey(
         val connectionMode: ConnectionMode,
-        val customConfig: CustomFirebaseConfig
+        val customConfig: CustomFirebaseConfig,
+        val ecoModeEnabled: Boolean
     )
 
     private val streamFlow: Flow<SignalsStreamState> = prefsStore.preferencesFlow
@@ -176,7 +180,7 @@ class TradingDeskViewModel(
             }
             currentPrefsSnapshot = prefs
         }
-        .distinctUntilChangedBy { StreamSourceKey(it.connectionMode, it.customConfig) }
+        .distinctUntilChangedBy { StreamSourceKey(it.connectionMode, it.customConfig, it.ecoModeEnabled) }
         .onEach {
             knownSignalStatuses.clear()
             autoTriggeredKeys.clear()
@@ -236,17 +240,34 @@ class TradingDeskViewModel(
                     } else {
                         _connectionStatus.value = ConnectionStatus.CONNECTING
                         _statusError.value = null
-                        customRepo.observeRtdbSignals(
-                            databaseUrl = dbUrl,
-                            onConnected = {
-                                _connectionStatus.value = ConnectionStatus.FIREBASE_LIVE
-                                _statusError.value = null
-                            },
-                            onDisconnected = { errMsg ->
-                                _connectionStatus.value = ConnectionStatus.DISCONNECTED
-                                _statusError.value = errMsg
-                            }
-                        ).map<List<TradingSignal>, SignalsStreamState> { list ->
+                        val sourceFlow = if (prefs.ecoModeEnabled) {
+                            customRepo.observeRtdbSignalsEco(
+                                databaseUrl = dbUrl,
+                                limit = 35,
+                                pollIntervalMillis = 20_000L,
+                                onConnected = {
+                                    _connectionStatus.value = ConnectionStatus.FIREBASE_LIVE
+                                    _statusError.value = null
+                                },
+                                onDisconnected = { errMsg ->
+                                    _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                                    _statusError.value = errMsg
+                                }
+                            )
+                        } else {
+                            customRepo.observeRtdbSignals(
+                                databaseUrl = dbUrl,
+                                onConnected = {
+                                    _connectionStatus.value = ConnectionStatus.FIREBASE_LIVE
+                                    _statusError.value = null
+                                },
+                                onDisconnected = { errMsg ->
+                                    _connectionStatus.value = ConnectionStatus.DISCONNECTED
+                                    _statusError.value = errMsg
+                                }
+                            )
+                        }
+                        sourceFlow.map<List<TradingSignal>, SignalsStreamState> { list ->
                             _connectionStatus.value = ConnectionStatus.FIREBASE_LIVE
                             SignalsStreamState.Success(list)
                         }.catch { error ->
@@ -378,11 +399,14 @@ class TradingDeskViewModel(
         val adminBundle = values[5] as AdminBundle
         val teamBundle = adminBundle.teamBundle
 
+        val now = System.currentTimeMillis()
         val effectiveAdminUnlocked = adminBundle.isAdminUnlocked || prefs.isOwnerDevice
-        val effectiveMemberStatus = if (effectiveAdminUnlocked || prefs.connectionMode != ConnectionMode.CUSTOM_RTDB) {
-            MemberAccessStatus.ACTIVE
-        } else {
-            teamBundle.memberAccessStatus
+        val effectiveMemberStatus = when {
+            effectiveAdminUnlocked || prefs.connectionMode != ConnectionMode.CUSTOM_RTDB -> MemberAccessStatus.ACTIVE
+            teamBundle.memberAccessStatus == MemberAccessStatus.ACTIVE &&
+                prefs.memberExpiresAtMillis > 0L &&
+                now >= prefs.memberExpiresAtMillis -> MemberAccessStatus.EXPIRED
+            else -> teamBundle.memberAccessStatus
         }
         val canReceiveSignals = effectiveAdminUnlocked || effectiveMemberStatus.canReceiveSignals
 
@@ -397,7 +421,6 @@ class TradingDeskViewModel(
         }
         val clearedCount = (signalList.size - afterClearLive.size).coerceAtLeast(0)
 
-        val now = System.currentTimeMillis()
         val visibleLive = if (prefs.liveTodayOnly) {
             afterClearLive.filter { sig ->
                 val ts = sig.effectiveTimestampMillis()
@@ -438,6 +461,8 @@ class TradingDeskViewModel(
             deviceId = prefs.deviceId,
             memberName = prefs.memberName,
             memberAccessStatus = effectiveMemberStatus,
+            memberExpiresAtMillis = prefs.memberExpiresAtMillis,
+            ecoModeEnabled = teamBundle.deskConfig.ecoPollingMode || prefs.ecoModeEnabled,
             deskConfig = teamBundle.deskConfig,
             teamMembers = teamBundle.teamMembers,
             isLoadingMembers = teamBundle.isLoadingMembers,
@@ -492,10 +517,12 @@ class TradingDeskViewModel(
             deviceId = devId,
             memberName = prefs.memberName,
             isOwnerDevice = isOwner
-        ).onSuccess { (status, config) ->
-            _memberAccessStatus.value = status
-            _deskConfig.value = config
-            prefsStore.setCachedMemberStatus(status)
+        ).onSuccess { syncRes ->
+            _memberAccessStatus.value = syncRes.status
+            _deskConfig.value = syncRes.deskConfig
+            prefsStore.setCachedMemberStatus(syncRes.status)
+            prefsStore.setCachedMemberExpiry(syncRes.expiresAtMillis)
+            prefsStore.setEcoModeEnabled(syncRes.deskConfig.ecoPollingMode)
         }.onFailure { err ->
             if (!silent) {
                 _snackbarEvents.tryEmit(err.localizedMessage ?: "Sync failed")
@@ -545,16 +572,38 @@ class TradingDeskViewModel(
         }
     }
 
-    private fun detectIncomingSignals(signals: List<TradingSignal>, isMuted: Boolean) {
+    private suspend fun detectIncomingSignals(signals: List<TradingSignal>, isMuted: Boolean) {
         val validSignals = signals.filter { it.id.isNotBlank() && it.isMeaningfulSignal() }
+        val prefs = currentPrefsSnapshot
+        val nowCheck = System.currentTimeMillis()
+        val notExpired = prefs.memberExpiresAtMillis <= 0L || nowCheck < prefs.memberExpiresAtMillis
+        val canReceive = prefs.isOwnerDevice || _isAdminUnlocked.value ||
+            (_memberAccessStatus.value.canReceiveSignals && notExpired)
+        val configKey = SignalAlertDispatcher.buildConfigKey(
+            prefs.connectionMode,
+            prefs.customConfig,
+            authenticatedUserId
+        )
+
+        val sharedDelta = SignalAlertDispatcher.evaluateAndDispatch(
+            context = null,
+            prefsStore = prefsStore,
+            configKey = configKey,
+            signals = validSignals,
+            canReceiveSignals = canReceive,
+            mutedPairs = prefs.mutedPairs,
+            isSoundMuted = isMuted,
+            postSystemNotifications = false
+        )
+
         if (!initialEmissionCaptured) {
             validSignals.forEach { knownSignalStatuses[it.id] = it.parsedStatus }
             initialEmissionCaptured = true
-            return
+            if (sharedDelta.newlyArrived.isEmpty() && sharedDelta.statusChanged.isEmpty()) {
+                return
+            }
         }
 
-        val prefs = currentPrefsSnapshot
-        val canReceive = prefs.isOwnerDevice || _isAdminUnlocked.value || _memberAccessStatus.value.canReceiveSignals
         if (!canReceive) {
             validSignals.forEach { knownSignalStatuses[it.id] = it.parsedStatus }
             return
@@ -613,7 +662,7 @@ class TradingDeskViewModel(
 
         if (newlyArrivedIds.isNotEmpty()) {
             _highlightedNewIds.update { it + newlyArrivedIds }
-            if (!isMuted) {
+            if (!isMuted && (sharedDelta.newlyArrived.isNotEmpty() || sharedDelta.statusChanged.isNotEmpty())) {
                 soundPlayer.playSignalAlert()
             }
             statusChanged.firstOrNull()?.let { changed ->
@@ -836,6 +885,72 @@ class TradingDeskViewModel(
         }
     }
 
+    fun extendMemberExpiry(deviceId: String, daysToAdd: Int) {
+        if (!_isAdminUnlocked.value && !currentPrefsSnapshot.isOwnerDevice) return
+        val dbUrl = currentPrefsSnapshot.customConfig.databaseURL
+        if (dbUrl.isBlank()) return
+        val member = _teamMembers.value.firstOrNull { it.deviceId == deviceId }
+        val now = System.currentTimeMillis()
+        val existingValidUntil = member?.expiresAtMillis?.takeIf { it > now } ?: now
+        val newExpiresAt = existingValidUntil + daysToAdd.coerceAtLeast(1) * 86_400_000L
+        viewModelScope.launch {
+            customRepo.updateMemberExpiry(dbUrl, deviceId, newExpiresAt, restoreActive = true).onSuccess {
+                _teamMembers.update { list ->
+                    list.map {
+                        if (it.deviceId == deviceId) {
+                            it.copy(status = MemberAccessStatus.ACTIVE.name, expiresAtMillis = newExpiresAt)
+                        } else {
+                            it
+                        }
+                    }
+                }
+                _snackbarEvents.tryEmit("Extended access by +$daysToAdd days")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(err.localizedMessage ?: "Failed to update validity")
+            }
+        }
+    }
+
+    fun clearMemberExpiry(deviceId: String) {
+        if (!_isAdminUnlocked.value && !currentPrefsSnapshot.isOwnerDevice) return
+        val dbUrl = currentPrefsSnapshot.customConfig.databaseURL
+        if (dbUrl.isBlank()) return
+        viewModelScope.launch {
+            customRepo.updateMemberExpiry(dbUrl, deviceId, 0L, restoreActive = true).onSuccess {
+                _teamMembers.update { list ->
+                    list.map {
+                        if (it.deviceId == deviceId) {
+                            it.copy(status = MemberAccessStatus.ACTIVE.name, expiresAtMillis = 0L)
+                        } else {
+                            it
+                        }
+                    }
+                }
+                _snackbarEvents.tryEmit("Member set to Unlimited validity")
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(err.localizedMessage ?: "Failed to update validity")
+            }
+        }
+    }
+
+    fun setEcoPollingMode(enabled: Boolean) {
+        if (!_isAdminUnlocked.value && !currentPrefsSnapshot.isOwnerDevice) return
+        val dbUrl = currentPrefsSnapshot.customConfig.databaseURL
+        if (dbUrl.isBlank()) return
+        viewModelScope.launch {
+            val next = _deskConfig.value.copy(ecoPollingMode = enabled)
+            customRepo.updateDeskConfig(dbUrl, next).onSuccess {
+                _deskConfig.value = next
+                prefsStore.setEcoModeEnabled(enabled)
+                _snackbarEvents.tryEmit(
+                    if (enabled) "Eco Mode ON (ETag sync for 500+ users)" else "Instant Live SSE stream restored"
+                )
+            }.onFailure { err ->
+                _snackbarEvents.tryEmit(err.localizedMessage ?: "Failed to toggle Eco Mode")
+            }
+        }
+    }
+
     fun setRequireMemberApproval(requireApproval: Boolean) {
         if (!_isAdminUnlocked.value && !currentPrefsSnapshot.isOwnerDevice) return
         val dbUrl = currentPrefsSnapshot.customConfig.databaseURL
@@ -989,6 +1104,7 @@ class TradingDeskViewModel(
             prefsStore.clearLiveDismissals()
             prefsStore.clearHistoryDismissals()
             prefsStore.saveCustomConfig(config, targetMode)
+            prefsStore.autoEnableBackgroundAlertsIfUnset()
             delay(250L)
             syncTeamAndDeskNow(silent = true)
             _snackbarEvents.tryEmit(

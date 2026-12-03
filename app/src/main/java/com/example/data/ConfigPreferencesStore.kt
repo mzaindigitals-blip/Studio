@@ -12,7 +12,9 @@ import com.example.model.CustomFirebaseConfig
 import com.example.model.MemberAccessStatus
 import com.example.ui.theme.DeskThemeId
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 
@@ -30,6 +32,7 @@ data class PersistedDeskPreferences(
     val clearedHistoryIds: Set<String> = emptySet(),
     val adminPin: String = "2026",
     val backgroundAlertsEnabled: Boolean = false,
+    val userToggledBackgroundAlerts: Boolean = false,
     val autoTrackTpSlEnabled: Boolean = false,
     val autoSaveCardImages: Boolean = false,
     val showManualStatusButtons: Boolean = false,
@@ -38,8 +41,28 @@ data class PersistedDeskPreferences(
     val isOwnerDevice: Boolean = false,
     val liveTodayOnly: Boolean = true,
     val mutedPairs: Set<String> = emptySet(),
-    val cachedMemberStatus: MemberAccessStatus = MemberAccessStatus.ACTIVE
-)
+    val cachedMemberStatus: MemberAccessStatus = MemberAccessStatus.ACTIVE,
+    val memberExpiresAtMillis: Long = 0L,
+    val ecoModeEnabled: Boolean = false,
+    val notifiedSignalsStateKey: String = "",
+    val notifiedSignalStatuses: Map<String, String> = emptyMap()
+) {
+    fun effectiveMemberStatus(nowMillis: Long = System.currentTimeMillis()): MemberAccessStatus {
+        return if (cachedMemberStatus == MemberAccessStatus.ACTIVE &&
+            memberExpiresAtMillis > 0L &&
+            nowMillis >= memberExpiresAtMillis
+        ) {
+            MemberAccessStatus.EXPIRED
+        } else {
+            cachedMemberStatus
+        }
+    }
+
+    fun isAccessAllowedNow(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        if (isOwnerDevice) return true
+        return effectiveMemberStatus(nowMillis).canReceiveSignals
+    }
+}
 
 class ConfigPreferencesStore(private val context: Context) {
     private object Keys {
@@ -58,6 +81,7 @@ class ConfigPreferencesStore(private val context: Context) {
         val CLEARED_HISTORY_IDS = stringSetPreferencesKey("cleared_history_ids")
         val ADMIN_PIN = stringPreferencesKey("admin_pin")
         val BACKGROUND_ALERTS = booleanPreferencesKey("background_alerts_enabled")
+        val USER_TOGGLED_BG_ALERTS = booleanPreferencesKey("user_toggled_bg_alerts_v1")
         val AUTO_TRACK_TP_SL = booleanPreferencesKey("auto_track_tp_sl_v2")
         val AUTO_SAVE_CARD_IMAGES = booleanPreferencesKey("auto_save_card_images_v2")
         val SHOW_MANUAL_STATUS_BUTTONS = booleanPreferencesKey("show_manual_status_buttons")
@@ -67,6 +91,10 @@ class ConfigPreferencesStore(private val context: Context) {
         val LIVE_TODAY_ONLY = booleanPreferencesKey("live_today_only")
         val MUTED_PAIRS = stringSetPreferencesKey("muted_pairs")
         val CACHED_MEMBER_STATUS = stringPreferencesKey("cached_member_status")
+        val MEMBER_EXPIRES_AT_MS = longPreferencesKey("member_expires_at_ms_v1")
+        val ECO_MODE_ENABLED = booleanPreferencesKey("eco_mode_enabled_v1")
+        val NOTIFIED_SIGNALS_CONFIG_KEY = stringPreferencesKey("notified_signals_config_key_v1")
+        val NOTIFIED_SIGNAL_STATUSES_JSON = stringPreferencesKey("notified_signal_statuses_json_v1")
     }
 
     val preferencesFlow: Flow<PersistedDeskPreferences> =
@@ -91,6 +119,7 @@ class ConfigPreferencesStore(private val context: Context) {
                 clearedHistoryIds = prefs[Keys.CLEARED_HISTORY_IDS] ?: emptySet(),
                 adminPin = prefs[Keys.ADMIN_PIN] ?: "2026",
                 backgroundAlertsEnabled = prefs[Keys.BACKGROUND_ALERTS] ?: false,
+                userToggledBackgroundAlerts = prefs[Keys.USER_TOGGLED_BG_ALERTS] ?: false,
                 autoTrackTpSlEnabled = prefs[Keys.AUTO_TRACK_TP_SL] ?: false,
                 autoSaveCardImages = prefs[Keys.AUTO_SAVE_CARD_IMAGES] ?: false,
                 showManualStatusButtons = prefs[Keys.SHOW_MANUAL_STATUS_BUTTONS] ?: false,
@@ -99,9 +128,15 @@ class ConfigPreferencesStore(private val context: Context) {
                 isOwnerDevice = prefs[Keys.IS_OWNER_DEVICE] ?: false,
                 liveTodayOnly = prefs[Keys.LIVE_TODAY_ONLY] ?: true,
                 mutedPairs = prefs[Keys.MUTED_PAIRS] ?: emptySet(),
-                cachedMemberStatus = MemberAccessStatus.fromRaw(prefs[Keys.CACHED_MEMBER_STATUS])
+                cachedMemberStatus = MemberAccessStatus.fromRaw(prefs[Keys.CACHED_MEMBER_STATUS]),
+                memberExpiresAtMillis = prefs[Keys.MEMBER_EXPIRES_AT_MS] ?: 0L,
+                ecoModeEnabled = prefs[Keys.ECO_MODE_ENABLED] ?: false,
+                notifiedSignalsStateKey = prefs[Keys.NOTIFIED_SIGNALS_CONFIG_KEY] ?: "",
+                notifiedSignalStatuses = decodeNotifiedMap(prefs[Keys.NOTIFIED_SIGNAL_STATUSES_JSON])
             )
         }
+
+    suspend fun readSnapshot(): PersistedDeskPreferences = preferencesFlow.first()
 
     suspend fun ensureDeviceId(): String {
         var resolved = ""
@@ -187,10 +222,60 @@ class ConfigPreferencesStore(private val context: Context) {
         }
     }
 
-    suspend fun setBackgroundAlertsEnabled(enabled: Boolean) {
+    suspend fun setBackgroundAlertsEnabled(enabled: Boolean, byUser: Boolean = true) {
         context.signalDeskDataStore.edit { prefs ->
             prefs[Keys.BACKGROUND_ALERTS] = enabled
+            if (byUser) {
+                prefs[Keys.USER_TOGGLED_BG_ALERTS] = true
+            }
         }
+    }
+
+    suspend fun autoEnableBackgroundAlertsIfUnset(): Boolean {
+        var enabledNow = false
+        context.signalDeskDataStore.edit { prefs ->
+            val userExplicitlyToggled = prefs[Keys.USER_TOGGLED_BG_ALERTS] ?: false
+            val currentlyEnabled = prefs[Keys.BACKGROUND_ALERTS] ?: false
+            if (!userExplicitlyToggled && !currentlyEnabled) {
+                prefs[Keys.BACKGROUND_ALERTS] = true
+                enabledNow = true
+            } else {
+                enabledNow = currentlyEnabled
+            }
+        }
+        return enabledNow
+    }
+
+    suspend fun commitNotifiedStates(configKey: String, states: Map<String, String>) {
+        val trimmed = if (states.size > 45) {
+            states.entries.toList().takeLast(45).associate { it.key to it.value }
+        } else {
+            states
+        }
+        val json = JSONObject().apply {
+            trimmed.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        context.signalDeskDataStore.edit { prefs ->
+            prefs[Keys.NOTIFIED_SIGNALS_CONFIG_KEY] = configKey
+            prefs[Keys.NOTIFIED_SIGNAL_STATUSES_JSON] = json
+        }
+    }
+
+    private fun decodeNotifiedMap(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = linkedMapOf<String, String>()
+            val it = obj.keys()
+            while (it.hasNext()) {
+                val key = it.next()
+                val value = obj.optString(key, "")
+                if (key.isNotBlank() && value.isNotBlank()) {
+                    result[key] = value
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
     }
 
     suspend fun setAutoTrackTpSlEnabled(enabled: Boolean) {
@@ -240,6 +325,18 @@ class ConfigPreferencesStore(private val context: Context) {
     suspend fun setCachedMemberStatus(status: MemberAccessStatus) {
         context.signalDeskDataStore.edit { prefs ->
             prefs[Keys.CACHED_MEMBER_STATUS] = status.name
+        }
+    }
+
+    suspend fun setCachedMemberExpiry(expiresAtMillis: Long) {
+        context.signalDeskDataStore.edit { prefs ->
+            prefs[Keys.MEMBER_EXPIRES_AT_MS] = expiresAtMillis.coerceAtLeast(0L)
+        }
+    }
+
+    suspend fun setEcoModeEnabled(enabled: Boolean) {
+        context.signalDeskDataStore.edit { prefs ->
+            prefs[Keys.ECO_MODE_ENABLED] = enabled
         }
     }
 }

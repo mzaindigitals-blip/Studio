@@ -23,18 +23,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Badge
+import androidx.compose.material.icons.rounded.BatteryAlert
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SettingsEthernet
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -71,6 +76,8 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.model.ConnectionMode
 import com.example.model.MemberAccessStatus
+import com.example.model.formatExpirySummary
+import com.example.service.NotificationDiagnostics
 import com.example.ui.components.AdminDeckCard
 import com.example.ui.components.LotSizeCalculatorCard
 import com.example.ui.components.MutedPairsManagerCard
@@ -138,13 +145,66 @@ def update_signal_status(signal_key, new_status, pnl_percent=None):
     res.raise_for_status()"""
 }
 
+private const val RTDB_RULES_APP_AND_BOT = """{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "signals": {
+      ".read": true,
+      ".write": true,
+      ".indexOn": ["timestamp"],
+      "${'$'}sigId": {
+        ".validate": "newData.hasChildren(['symbol', 'side', 'entry']) || !newData.exists()"
+      }
+    },
+    "desk_config": {
+      ".read": true,
+      ".write": true,
+      ".validate": "newData.hasChildren(['updatedAt'])"
+    },
+    "team_members": {
+      ".read": true,
+      "${'$'}deviceId": {
+        ".write": true,
+        ".validate": "newData.hasChildren(['deviceId', 'status']) || !newData.exists()"
+      }
+    }
+  }
+}"""
+
+private const val RTDB_RULES_BOT_SECRET_LOCKED = """{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "signals": {
+      ".read": true,
+      ".write": false,
+      ".indexOn": ["timestamp"]
+    },
+    "desk_config": {
+      ".read": true,
+      ".write": false
+    },
+    "team_members": {
+      ".read": false,
+      "${'$'}deviceId": {
+        ".read": true,
+        ".write": "!data.exists() || (newData.exists() && newData.child('status').val() == data.child('status').val() && newData.child('expiresAtMillis').val() == data.child('expiresAtMillis').val())"
+      }
+    }
+  }
+}"""
+
 @Composable
 fun BridgeAndSettingsScreen(
     uiState: TradingDeskUiState,
+    notificationDiagnostics: NotificationDiagnostics = NotificationDiagnostics(),
     onOpenFirebaseSetup: () -> Unit,
     onLoadDemoMode: () -> Unit,
     onTestSound: () -> Unit,
     onToggleBackgroundAlerts: () -> Unit,
+    onOpenNotificationSettings: () -> Unit = {},
+    onOpenBatterySettings: () -> Unit = {},
     onRestoreClearedFeed: () -> Unit,
     onSelectTheme: (DeskThemeId) -> Unit,
     onSetLightMode: (Boolean) -> Unit = {},
@@ -159,9 +219,12 @@ fun BridgeAndSettingsScreen(
     onPruneOldSignals: () -> Unit,
     onRefreshTeamMembers: () -> Unit,
     onUpdateMemberStatus: (String, MemberAccessStatus) -> Unit,
+    onExtendMemberExpiry: (String, Int) -> Unit = { _, _ -> },
+    onClearMemberExpiry: (String) -> Unit = {},
     onRemoveTeamMember: (String) -> Unit,
     onPublishAnnouncement: (String) -> Unit,
     onSetRequireMemberApproval: (Boolean) -> Unit,
+    onToggleEcoPollingMode: (Boolean) -> Unit = {},
     onToggleAutoTrackTpSl: (Boolean) -> Unit = {},
     onToggleAutoSaveCards: (Boolean) -> Unit = {},
     onToggleShowManualButtons: (Boolean) -> Unit = {},
@@ -256,9 +319,12 @@ fun BridgeAndSettingsScreen(
                     onPruneOldSignals = onPruneOldSignals,
                     onRefreshTeamMembers = onRefreshTeamMembers,
                     onUpdateMemberStatus = onUpdateMemberStatus,
+                    onExtendMemberExpiry = onExtendMemberExpiry,
+                    onClearMemberExpiry = onClearMemberExpiry,
                     onRemoveTeamMember = onRemoveTeamMember,
                     onPublishAnnouncement = onPublishAnnouncement,
                     onSetRequireMemberApproval = onSetRequireMemberApproval,
+                    onToggleEcoPollingMode = onToggleEcoPollingMode,
                     onToggleAutoTrackTpSl = onToggleAutoTrackTpSl,
                     onToggleAutoSaveCards = onToggleAutoSaveCards,
                     onToggleShowManualButtons = onToggleShowManualButtons,
@@ -347,10 +413,11 @@ fun BridgeAndSettingsScreen(
                             }
                         }
                         ConnectionMode.CUSTOM_RTDB -> {
+                            val syncTag = if (uiState.ecoModeEnabled) "Eco Mode (ETag 500+ Users)" else "Instant Live Stream"
                             if (uiState.isAdminUnlocked) {
-                                "Active Source: RTDB (${uiState.customConfig.databaseURL})"
+                                "Active Source: RTDB · $syncTag (${uiState.customConfig.databaseURL})"
                             } else {
-                                "Active Source: Digital Vertex Team Live Stream"
+                                "Active Source: Digital Vertex Team · $syncTag"
                             }
                         }
                         ConnectionMode.CUSTOM_FIRESTORE -> "Active Source: Custom Firestore (${uiState.customConfig.projectId})"
@@ -416,6 +483,21 @@ fun BridgeAndSettingsScreen(
                         }
                     }
 
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    AlertAndBatteryHealthPanel(
+                        diagnostics = notificationDiagnostics,
+                        onOpenNotificationSettings = onOpenNotificationSettings,
+                        onOpenBatterySettings = onOpenBatterySettings,
+                        onRequestPermission = {
+                            if (!notificationDiagnostics.hasPermission) {
+                                onToggleBackgroundAlerts()
+                            } else {
+                                onOpenNotificationSettings()
+                            }
+                        }
+                    )
+
                     Spacer(modifier = Modifier.height(12.dp))
 
                     Row(
@@ -480,7 +562,7 @@ fun BridgeAndSettingsScreen(
                                 modifier = Modifier.size(16.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Test Sound")
+                            Text("Test Alert & Sound")
                         }
 
                         if (uiState.clearedSignalsCount > 0) {
@@ -537,6 +619,34 @@ fun BridgeAndSettingsScreen(
             }
 
             item {
+                CodeGuideCard(
+                    icon = Icons.Rounded.Security,
+                    title = "Firebase RTDB Security Rules (App + Bot Ready)",
+                    subtitle = "Paste in Firebase Console -> Realtime Database -> Rules -> Publish (keeps mobile Admin & Python bot working while blocking root writes):",
+                    code = RTDB_RULES_APP_AND_BOT,
+                    accentColor = colors.emeraldBuy,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(RTDB_RULES_APP_AND_BOT))
+                        onShowMessage("App+Bot RTDB Security Rules copied")
+                    }
+                )
+            }
+
+            item {
+                CodeGuideCard(
+                    icon = Icons.Rounded.Security,
+                    title = "Strict Lock Rules (Requires Bot ?auth=SECRET)",
+                    subtitle = "Maximum protection: blocks all client writes to signals/expiry. Use ONLY if your Python bot appends ?auth=YOUR_DATABASE_SECRET (manage team from Firebase Console):",
+                    code = RTDB_RULES_BOT_SECRET_LOCKED,
+                    accentColor = colors.crimsonSell,
+                    onCopy = {
+                        clipboard.setText(AnnotatedString(RTDB_RULES_BOT_SECRET_LOCKED))
+                        onShowMessage("Strict Bot-Secret RTDB Rules copied")
+                    }
+                )
+            }
+
+            item {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = colors.surface,
@@ -554,8 +664,8 @@ fun BridgeAndSettingsScreen(
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "• Foreground app streams only the latest 35 signals (`limitToLast=35`), background listener uses `limitToLast=20`.\n" +
+                                "• Eco Mode (in Owner Command Center) switches all phones to ETag 304 periodic sync — removing Spark's 100-connection ceiling for 500+ customers.\n" +
                                 "• Pair stops: Turning off a pair in your VPS bot stops notifications automatically, and clients can mute individual pairs locally.\n" +
-                                "• Zero Firebase Storage: Signal cards render locally in RAM and save PNGs only on user click.\n" +
                                 "• Use 'Prune Keep 35' periodically to keep your Spark RTDB tiny and ultra-fast for all friends.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.textSecondary,
@@ -579,7 +689,12 @@ private fun MemberProfileCard(
     val statusColor = when (uiState.memberAccessStatus) {
         MemberAccessStatus.ACTIVE -> colors.emeraldBuy
         MemberAccessStatus.PENDING, MemberAccessStatus.PAUSED -> colors.goldAccent
-        MemberAccessStatus.BLOCKED -> colors.crimsonSell
+        MemberAccessStatus.EXPIRED, MemberAccessStatus.BLOCKED -> colors.crimsonSell
+    }
+    val planValidity = if (uiState.isAdminUnlocked) {
+        "Owner · Unlimited"
+    } else {
+        formatExpirySummary(uiState.memberExpiresAtMillis)
     }
 
     Surface(
@@ -613,12 +728,12 @@ private fun MemberProfileCard(
                             color = colors.textPrimary
                         )
                         Text(
-                            text = "Device ID: ${uiState.deviceId.ifBlank { "Generating..." }}",
+                            text = "ID: ${uiState.deviceId.ifBlank { "Generating..." }} · Plan: $planValidity",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 10.sp
                             ),
-                            color = colors.textMuted
+                            color = if (uiState.memberAccessStatus == MemberAccessStatus.EXPIRED) colors.crimsonSell else colors.textMuted
                         )
                     }
                 }
@@ -975,3 +1090,182 @@ private fun CodeGuideCard(
         }
     }
 }
+
+@Composable
+private fun AlertAndBatteryHealthPanel(
+    diagnostics: NotificationDiagnostics,
+    onOpenNotificationSettings: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
+    onRequestPermission: () -> Unit
+) {
+    val colors = TerminalTheme.colors
+    val soundReady = diagnostics.hasPermission &&
+        diagnostics.areNotificationsEnabled &&
+        !diagnostics.isSignalChannelBlocked &&
+        !diagnostics.isChannelSoundMuted
+    val batteryReady = diagnostics.isIgnoringBatteryOptimizations
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = colors.surfaceElevated,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (soundReady && batteryReady) {
+                colors.emeraldBuy.copy(alpha = 0.4f)
+            } else {
+                colors.goldAccent.copy(alpha = 0.55f)
+            }
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Alert & Battery Health Check",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.textPrimary
+            )
+
+            // Sound & Permission Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (soundReady) Icons.Rounded.CheckCircle else Icons.Rounded.NotificationsOff,
+                        contentDescription = null,
+                        tint = if (soundReady) colors.emeraldBuy else colors.crimsonSell,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = when {
+                                !diagnostics.hasPermission || !diagnostics.areNotificationsEnabled ->
+                                    "Notifications Blocked by Phone"
+                                diagnostics.isSignalChannelBlocked ->
+                                    "Signal Channel Blocked"
+                                diagnostics.isChannelSoundMuted ->
+                                    "Notification Sound Muted in System"
+                                !diagnostics.isRingerNormal ->
+                                    "Phone Ringer on Silent / Vibrate"
+                                else ->
+                                    "Sound & Alert Channel Active"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (soundReady && diagnostics.isRingerNormal) colors.emeraldBuy else colors.goldAccent
+                        )
+                        Text(
+                            text = if (soundReady) {
+                                "Custom chime & lockscreen popup enabled"
+                            } else {
+                                "Tap Sound Settings and turn ON Sound + Pop on screen"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                OutlinedButton(
+                    onClick = if (!diagnostics.hasPermission) onRequestPermission else onOpenNotificationSettings,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (soundReady) colors.border else colors.goldAccent.copy(alpha = 0.7f)
+                    ),
+                    modifier = Modifier.testTag("settings_sound_channel_button")
+                ) {
+                    Text(
+                        text = if (!diagnostics.hasPermission) "Allow" else "Sound Settings",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (soundReady) colors.textPrimary else colors.goldAccent
+                    )
+                }
+            }
+
+            // Battery Optimization Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = if (batteryReady) Icons.Rounded.BatteryChargingFull else Icons.Rounded.BatteryAlert,
+                        contentDescription = null,
+                        tint = if (batteryReady) colors.emeraldBuy else colors.goldAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column {
+                        Text(
+                            text = if (batteryReady) {
+                                "Battery: Unrestricted · 24/7 Safe"
+                            } else {
+                                "Battery Optimized (3–4h / Clear All risk)"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (batteryReady) colors.emeraldBuy else colors.goldAccent
+                        )
+                        Text(
+                            text = if (batteryReady) {
+                                "Background service protected against Doze sleep"
+                            } else {
+                                "Set Battery to Unrestricted so Android never kills alerts"
+                            },
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = colors.textSecondary
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(6.dp))
+                OutlinedButton(
+                    onClick = onOpenBatterySettings,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (batteryReady) colors.border else colors.goldAccent.copy(alpha = 0.7f)
+                    ),
+                    modifier = Modifier.testTag("settings_battery_unrestricted_button")
+                ) {
+                    Text(
+                        text = if (batteryReady) "Verified" else "Set Unrestricted",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (batteryReady) colors.emeraldBuy else colors.goldAccent
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Tip: On Xiaomi, Vivo, Oppo & Realme phones, also enable Autostart & lock Digital Vertex in Recent Apps if Clear All stops alerts.",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 15.sp),
+                    color = colors.textMuted
+                )
+            }
+        }
+    }
+}
+

@@ -50,7 +50,9 @@ class CustomFirebaseRepository(private val appContext: Context) {
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS) // Required for long-lived SSE streams
+        .readTimeout(75, TimeUnit.SECONDS) // RTDB SSE sends keep-alive every ~30s; 75s detects dead Doze sockets
+        .pingInterval(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
         .build()
 
     private val restClient = OkHttpClient.Builder()
@@ -59,6 +61,13 @@ class CustomFirebaseRepository(private val appContext: Context) {
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val rtdbEtagCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, List<TradingSignal>>>()
+
+    data class TeamSyncResult(
+        val status: MemberAccessStatus,
+        val expiresAtMillis: Long,
+        val deskConfig: DeskConfig
+    )
 
     // --- REALTIME DATABASE (SSE + REST) ---
 
@@ -135,6 +144,117 @@ class CustomFirebaseRepository(private val appContext: Context) {
             }
         }
     }.flowOn(Dispatchers.IO)
+
+    fun observeRtdbSignalsEco(
+        databaseUrl: String,
+        limit: Int = 35,
+        pollIntervalMillis: Long = 20_000L,
+        onConnected: () -> Unit,
+        onDisconnected: (String) -> Unit
+    ): Flow<List<TradingSignal>> = flow {
+        val baseUrl = databaseUrl.trim().trimEnd('/')
+        var hasConnectedOnce = false
+        while (currentCoroutineContext().isActive) {
+            val res = fetchRtdbSignalsOnce(
+                databaseUrl = baseUrl,
+                limit = limit,
+                useEtagCache = true
+            )
+            res.onSuccess { list ->
+                hasConnectedOnce = true
+                onConnected()
+                emit(list)
+            }.onFailure { err ->
+                onDisconnected(err.localizedMessage ?: "Eco sync failed")
+            }
+            delay(if (hasConnectedOnce) pollIntervalMillis else 5_000L)
+        }
+    }.flowOn(Dispatchers.IO)
+
+    suspend fun fetchRtdbSignalsOnce(
+        databaseUrl: String,
+        limit: Int = 20,
+        useEtagCache: Boolean = true
+    ): Result<List<TradingSignal>> = withContext(Dispatchers.IO) {
+        try {
+            val baseUrl = databaseUrl.trim().trimEnd('/')
+            require(baseUrl.isNotBlank()) { "Missing databaseURL" }
+            val limitedUrl = "$baseUrl/signals.json?orderBy=%22%24key%22&limitToLast=$limit"
+            val cached = if (useEtagCache) rtdbEtagCache[limitedUrl] else null
+
+            val reqBuilder = Request.Builder()
+                .url(limitedUrl)
+                .header("X-Firebase-ETag", "true")
+                .get()
+            if (cached != null) {
+                reqBuilder.header("If-None-Match", cached.first)
+            }
+
+            restClient.newCall(reqBuilder.build()).execute().use { res ->
+                if (res.code == 304 && cached != null) {
+                    return@withContext Result.success(cached.second)
+                }
+                if (res.code == 400) {
+                    res.close()
+                    val fallbackUrl = "$baseUrl/signals.json"
+                    val fallbackCached = if (useEtagCache) rtdbEtagCache[fallbackUrl] else null
+                    val fallbackBuilder = Request.Builder()
+                        .url(fallbackUrl)
+                        .header("X-Firebase-ETag", "true")
+                        .get()
+                    if (fallbackCached != null) {
+                        fallbackBuilder.header("If-None-Match", fallbackCached.first)
+                    }
+                    restClient.newCall(fallbackBuilder.build()).execute().use { fallbackRes ->
+                        if (fallbackRes.code == 304 && fallbackCached != null) {
+                            return@withContext Result.success(fallbackCached.second)
+                        }
+                        if (!fallbackRes.isSuccessful) {
+                            return@withContext Result.failure(IllegalStateException("RTDB HTTP ${fallbackRes.code}"))
+                        }
+                        val raw = fallbackRes.body?.string() ?: "null"
+                        val parsed = parseRestSignalsMap(raw)
+                        val newEtag = fallbackRes.header("ETag")
+                        if (useEtagCache && !newEtag.isNullOrBlank()) {
+                            rtdbEtagCache[fallbackUrl] = newEtag to parsed
+                        }
+                        return@withContext Result.success(parsed)
+                    }
+                }
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("RTDB HTTP ${res.code}"))
+                }
+                val raw = res.body?.string() ?: "null"
+                val parsed = parseRestSignalsMap(raw)
+                val newEtag = res.header("ETag")
+                if (useEtagCache && !newEtag.isNullOrBlank()) {
+                    rtdbEtagCache[limitedUrl] = newEtag to parsed
+                }
+                Result.success(parsed)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    internal fun parseRestSignalsMap(rawJson: String): List<TradingSignal> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty() || trimmed == "null") return emptyList()
+        val root = JSONObject(trimmed)
+        val parsed = mutableListOf<TradingSignal>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            val itemObj = root.optJSONObject(key) ?: continue
+            val sig = parseValidSignalOrNull(key, itemObj)
+            if (sig != null && sig.isMeaningfulSignal()) {
+                parsed.add(sig)
+            }
+        }
+        return parsed.sortedByDescending { it.effectiveTimestampMillis() }
+    }
 
     suspend fun fetchRtdbStats(databaseUrl: String): TradeStats? = withContext(Dispatchers.IO) {
         try {
@@ -250,13 +370,19 @@ class CustomFirebaseRepository(private val appContext: Context) {
         memberName: String,
         isOwnerDevice: Boolean,
         appVersion: String = "1.0"
-    ): Result<Pair<MemberAccessStatus, DeskConfig>> = withContext(Dispatchers.IO) {
+    ): Result<TeamSyncResult> = withContext(Dispatchers.IO) {
         try {
             val baseUrl = databaseUrl.trim().trimEnd('/')
             val deskConfig = fetchDeskConfigInternal(baseUrl)
 
             if (deviceId.isBlank()) {
-                return@withContext Result.success(MemberAccessStatus.ACTIVE to deskConfig)
+                return@withContext Result.success(
+                    TeamSyncResult(
+                        status = MemberAccessStatus.ACTIVE,
+                        expiresAtMillis = 0L,
+                        deskConfig = deskConfig
+                    )
+                )
             }
 
             val memberReq = Request.Builder().url("$baseUrl/team_members/$deviceId.json").get().build()
@@ -270,7 +396,9 @@ class CustomFirebaseRepository(private val appContext: Context) {
 
             val now = System.currentTimeMillis()
             val resolvedStatus: MemberAccessStatus
+            val resolvedExpiry: Long
             if (existingObj == null) {
+                resolvedExpiry = 0L
                 resolvedStatus = when {
                     isOwnerDevice -> MemberAccessStatus.ACTIVE
                     deskConfig.requireApproval -> MemberAccessStatus.PENDING
@@ -282,6 +410,7 @@ class CustomFirebaseRepository(private val appContext: Context) {
                     put("status", resolvedStatus.name)
                     put("joinedAt", now)
                     put("lastSeenAt", now)
+                    put("expiresAtMillis", 0L)
                     put("appVersion", appVersion)
                 }.toString()
                 val putReq = Request.Builder()
@@ -291,19 +420,26 @@ class CustomFirebaseRepository(private val appContext: Context) {
                 restClient.newCall(putReq).execute().close()
             } else {
                 val remoteStatus = MemberAccessStatus.fromRaw(existingObj.optString("status", "ACTIVE"))
-                resolvedStatus = if (isOwnerDevice) MemberAccessStatus.ACTIVE else remoteStatus
+                resolvedExpiry = if (isOwnerDevice) 0L else existingObj.optLong("expiresAtMillis", 0L).coerceAtLeast(0L)
+                val isExpiredNow = !isOwnerDevice && resolvedExpiry > 0L && now >= resolvedExpiry
+                resolvedStatus = when {
+                    isOwnerDevice -> MemberAccessStatus.ACTIVE
+                    remoteStatus == MemberAccessStatus.ACTIVE && isExpiredNow -> MemberAccessStatus.EXPIRED
+                    else -> remoteStatus
+                }
                 val lastSeen = existingObj.optLong("lastSeenAt", 0L)
                 val storedName = existingObj.optString("name", "")
                 val cleanName = memberName.trim().ifBlank { "Trader" }.take(32)
                 val needsHeartbeat = (now - lastSeen) >= 10 * 60_000L
                 val needsNameUpdate = cleanName.isNotBlank() && cleanName != "Trader" && cleanName != storedName
-                val needsOwnerRestore = isOwnerDevice && remoteStatus != MemberAccessStatus.ACTIVE
+                val needsStatusPatch = (isOwnerDevice && remoteStatus != MemberAccessStatus.ACTIVE) ||
+                    (remoteStatus == MemberAccessStatus.ACTIVE && isExpiredNow)
 
-                if (needsHeartbeat || needsNameUpdate || needsOwnerRestore) {
+                if (needsHeartbeat || needsNameUpdate || needsStatusPatch) {
                     val patchObj = JSONObject().apply {
                         if (needsHeartbeat) put("lastSeenAt", now)
                         if (needsNameUpdate) put("name", cleanName)
-                        if (needsOwnerRestore) put("status", MemberAccessStatus.ACTIVE.name)
+                        if (needsStatusPatch) put("status", resolvedStatus.name)
                     }.toString()
                     val patchReq = Request.Builder()
                         .url("$baseUrl/team_members/$deviceId.json")
@@ -312,7 +448,13 @@ class CustomFirebaseRepository(private val appContext: Context) {
                     restClient.newCall(patchReq).execute().close()
                 }
             }
-            Result.success(resolvedStatus to deskConfig)
+            Result.success(
+                TeamSyncResult(
+                    status = resolvedStatus,
+                    expiresAtMillis = resolvedExpiry,
+                    deskConfig = deskConfig
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -331,6 +473,7 @@ class CustomFirebaseRepository(private val appContext: Context) {
                 DeskConfig(
                     announcement = obj.optString("announcement", "").trim(),
                     requireApproval = obj.optBoolean("requireApproval", false),
+                    ecoPollingMode = obj.optBoolean("ecoPollingMode", false),
                     updatedAt = obj.optLong("updatedAt", 0L)
                 )
             }
@@ -362,6 +505,7 @@ class CustomFirebaseRepository(private val appContext: Context) {
                             status = item.optString("status", MemberAccessStatus.ACTIVE.name),
                             joinedAt = item.optLong("joinedAt", 0L),
                             lastSeenAt = item.optLong("lastSeenAt", 0L),
+                            expiresAtMillis = item.optLong("expiresAtMillis", 0L).coerceAtLeast(0L),
                             appVersion = item.optString("appVersion", "1.0")
                         )
                     )
@@ -392,6 +536,37 @@ class CustomFirebaseRepository(private val appContext: Context) {
             restClient.newCall(req).execute().use { res ->
                 if (!res.isSuccessful) {
                     return@withContext Result.failure(IllegalStateException("Update member HTTP ${res.code}"))
+                }
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateMemberExpiry(
+        databaseUrl: String,
+        deviceId: String,
+        expiresAtMillis: Long,
+        restoreActive: Boolean = true
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val baseUrl = databaseUrl.trim().trimEnd('/')
+            val payload = JSONObject().apply {
+                put("expiresAtMillis", expiresAtMillis.coerceAtLeast(0L))
+                if (restoreActive) {
+                    put("status", MemberAccessStatus.ACTIVE.name)
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/team_members/$deviceId.json")
+                .patch(payload.toRequestBody(jsonMediaType))
+                .build()
+            restClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) {
+                    return@withContext Result.failure(IllegalStateException("Update expiry HTTP ${res.code}"))
                 }
             }
             Result.success(Unit)
@@ -434,6 +609,7 @@ class CustomFirebaseRepository(private val appContext: Context) {
             val payload = JSONObject().apply {
                 put("announcement", config.announcement.trim().take(240))
                 put("requireApproval", config.requireApproval)
+                put("ecoPollingMode", config.ecoPollingMode)
                 put("updatedAt", System.currentTimeMillis())
             }.toString()
             val req = Request.Builder()

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Key
@@ -36,6 +37,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.TouchApp
@@ -76,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.MemberAccessStatus
 import com.example.model.TeamMember
+import com.example.model.formatExpirySummary
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.TabularMonoStyle
 import com.example.ui.theme.TerminalTheme
@@ -196,9 +199,12 @@ fun AdminDeckCard(
     onPruneOldSignals: () -> Unit,
     onRefreshTeamMembers: () -> Unit,
     onUpdateMemberStatus: (String, MemberAccessStatus) -> Unit,
+    onExtendMemberExpiry: (String, Int) -> Unit = { _, _ -> },
+    onClearMemberExpiry: (String) -> Unit = {},
     onRemoveTeamMember: (String) -> Unit,
     onPublishAnnouncement: (String) -> Unit,
     onSetRequireMemberApproval: (Boolean) -> Unit,
+    onToggleEcoPollingMode: (Boolean) -> Unit = {},
     onToggleAutoTrackTpSl: (Boolean) -> Unit = {},
     onToggleAutoSaveCards: (Boolean) -> Unit = {},
     onToggleShowManualButtons: (Boolean) -> Unit = {},
@@ -216,10 +222,11 @@ fun AdminDeckCard(
     }
     var showConfirmClearDialog by remember { mutableStateOf(false) }
 
-    val activeMembers = uiState.teamMembers.count { it.parsedStatus == MemberAccessStatus.ACTIVE }
-    val pendingMembers = uiState.teamMembers.count { it.parsedStatus == MemberAccessStatus.PENDING }
+    val activeMembers = uiState.teamMembers.count { it.effectiveStatus() == MemberAccessStatus.ACTIVE }
+    val pendingMembers = uiState.teamMembers.count { it.effectiveStatus() == MemberAccessStatus.PENDING }
     val pausedMembers = uiState.teamMembers.count {
-        it.parsedStatus == MemberAccessStatus.PAUSED || it.parsedStatus == MemberAccessStatus.BLOCKED
+        val st = it.effectiveStatus()
+        st == MemberAccessStatus.PAUSED || st == MemberAccessStatus.BLOCKED || st == MemberAccessStatus.EXPIRED
     }
 
     Surface(
@@ -390,6 +397,21 @@ fun AdminDeckCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
+            AdminToggleRow(
+                icon = Icons.Rounded.Eco,
+                title = "Eco Mode (100+ Users · Free Spark)",
+                subtitle = if (uiState.deskConfig.ecoPollingMode) {
+                    "Active: Zero permanent sockets (20s live / 45s background ETag 304 sync) — scales past 100-user limit"
+                } else {
+                    "Instant SSE live stream active (best for < 90 online users; switch ON when growing past 80+)"
+                },
+                checked = uiState.deskConfig.ecoPollingMode,
+                onCheckedChange = onToggleEcoPollingMode,
+                testTag = "toggle_eco_polling_mode"
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
             // Broadcast Notice Editor
             Surface(
                 shape = RoundedCornerShape(10.dp),
@@ -493,6 +515,8 @@ fun AdminDeckCard(
                             onApprove = { onUpdateMemberStatus(member.deviceId, MemberAccessStatus.ACTIVE) },
                             onPause = { onUpdateMemberStatus(member.deviceId, MemberAccessStatus.PAUSED) },
                             onBlock = { onUpdateMemberStatus(member.deviceId, MemberAccessStatus.BLOCKED) },
+                            onExtendDays = { days -> onExtendMemberExpiry(member.deviceId, days) },
+                            onClearExpiry = { onClearMemberExpiry(member.deviceId) },
                             onRemove = { onRemoveTeamMember(member.deviceId) }
                         )
                     }
@@ -854,16 +878,18 @@ private fun TeamMemberRosterRow(
     onApprove: () -> Unit,
     onPause: () -> Unit,
     onBlock: () -> Unit,
+    onExtendDays: (Int) -> Unit,
+    onClearExpiry: () -> Unit,
     onRemove: () -> Unit
 ) {
     val colors = TerminalTheme.colors
-    val status = member.parsedStatus
+    val status = member.effectiveStatus()
     val statusColor = when (status) {
         MemberAccessStatus.ACTIVE -> colors.emeraldBuy
-        MemberAccessStatus.PENDING -> colors.goldAccent
-        MemberAccessStatus.PAUSED -> colors.goldAccent
-        MemberAccessStatus.BLOCKED -> colors.crimsonSell
+        MemberAccessStatus.PENDING, MemberAccessStatus.PAUSED -> colors.goldAccent
+        MemberAccessStatus.EXPIRED, MemberAccessStatus.BLOCKED -> colors.crimsonSell
     }
+    val expirySummary = formatExpirySummary(member.expiresAtMillis)
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -897,12 +923,12 @@ private fun TeamMemberRosterRow(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "${member.deviceId} · ${formatRelativeLastSeen(member.lastSeenAt)}",
+                            text = "${member.deviceId} · ${formatRelativeLastSeen(member.lastSeenAt)} · Plan: $expirySummary",
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontFamily = JetBrainsMonoFontFamily,
                                 fontSize = 10.sp
                             ),
-                            color = colors.textMuted
+                            color = if (status == MemberAccessStatus.EXPIRED) colors.crimsonSell else colors.textMuted
                         )
                     }
                 }
@@ -964,8 +990,74 @@ private fun TeamMemberRosterRow(
                         modifier = Modifier.weight(1f)
                     )
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Schedule,
+                        contentDescription = "Plan validity",
+                        tint = colors.cyanInfo,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    SmallValidityChip(
+                        label = "+7d",
+                        accent = colors.cyanInfo,
+                        onClick = { onExtendDays(7) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SmallValidityChip(
+                        label = "+30d",
+                        accent = colors.emeraldBuy,
+                        onClick = { onExtendDays(30) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SmallValidityChip(
+                        label = "+90d",
+                        accent = colors.goldAccent,
+                        onClick = { onExtendDays(90) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (member.expiresAtMillis > 0L) {
+                        SmallValidityChip(
+                            label = "Unlimited",
+                            accent = colors.textSecondary,
+                            onClick = onClearExpiry,
+                            modifier = Modifier.weight(1.25f)
+                        )
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun SmallValidityChip(
+    label: String,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedButton(
+        onClick = onClick,
+        shape = RoundedCornerShape(7.dp),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = accent.copy(alpha = 0.06f),
+            contentColor = accent
+        ),
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+        modifier = modifier.height(30.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+            maxLines = 1
+        )
     }
 }
 

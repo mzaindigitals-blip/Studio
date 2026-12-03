@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -8,8 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
-import android.media.RingtoneManager
+import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -21,10 +25,32 @@ import com.example.model.TradingSignal
 import com.example.model.formatPnlPercent
 import com.example.model.formatPrice
 
+data class NotificationDiagnostics(
+    val hasPermission: Boolean = true,
+    val areNotificationsEnabled: Boolean = true,
+    val isSignalChannelBlocked: Boolean = false,
+    val isChannelSoundMuted: Boolean = false,
+    val isRingerNormal: Boolean = true,
+    val isIgnoringBatteryOptimizations: Boolean = false
+) {
+    val hasAnyBlocker: Boolean
+        get() = !hasPermission ||
+            !areNotificationsEnabled ||
+            isSignalChannelBlocked ||
+            isChannelSoundMuted ||
+            !isIgnoringBatteryOptimizations
+}
+
 object SignalNotificationHelper {
     const val CHANNEL_MONITOR = "digital_vertex_monitor"
-    const val CHANNEL_SIGNALS = "digital_vertex_signals"
+    const val CHANNEL_SIGNALS = "digital_vertex_signals_v2"
+    const val CHANNEL_SIGNALS_MUTED = "digital_vertex_signals_muted_v2"
     const val MONITOR_NOTIFICATION_ID = 1001
+    private const val TEST_NOTIFICATION_ID = 1999
+
+    private fun customAlertSoundUri(context: Context): Uri {
+        return Uri.parse("android.resource://${context.packageName}/${R.raw.dvx_signal_alert}")
+    }
 
     fun ensureChannels(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -37,42 +63,64 @@ object SignalNotificationHelper {
         ).apply {
             description = "Keeps Digital Vertex connected to receive real-time signals in background."
             setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
         }
 
-        val soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+        val soundUri = customAlertSoundUri(context)
+        val audioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+
         val signalChannel = NotificationChannel(
             CHANNEL_SIGNALS,
-            "Trading Signal Alerts",
+            "Trading Signal Alerts (Sound)",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "High-priority alerts when a new BUY/SELL signal or TP/SL hit arrives."
+            description = "High-priority sound & popup alerts when a new BUY/SELL signal or TP/SL hit arrives."
+            enableLights(true)
             enableVibration(true)
-            vibrationPattern = longArrayOf(0L, 180L, 80L, 220L)
-            setSound(
-                soundUri,
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
+            vibrationPattern = longArrayOf(0L, 220L, 90L, 260L)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            setSound(soundUri, audioAttributes)
+        }
+
+        val mutedChannel = NotificationChannel(
+            CHANNEL_SIGNALS_MUTED,
+            "Trading Signal Alerts (Silent)",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Silent signal notifications when in-app alerts are muted."
+            setSound(null, null)
+            enableVibration(true)
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
         }
 
         manager.createNotificationChannel(monitorChannel)
         manager.createNotificationChannel(signalChannel)
+        manager.createNotificationChannel(mutedChannel)
     }
 
-    fun buildMonitorNotification(context: Context, statusText: String) =
-        NotificationCompat.Builder(context, CHANNEL_MONITOR)
+    fun buildMonitorNotification(context: Context, statusText: String): Notification {
+        ensureChannels(context)
+        return NotificationCompat.Builder(context, CHANNEL_MONITOR)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle("Digital Vertex · Live Monitor")
             .setContentText(statusText)
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(createLaunchIntent(context))
             .build()
+    }
 
-    fun showNewSignalNotification(context: Context, signal: TradingSignal) {
+    fun showNewSignalNotification(
+        context: Context,
+        signal: TradingSignal,
+        isSoundMuted: Boolean = false
+    ) {
         if (!hasNotificationPermission(context)) return
 
         ensureChannels(context)
@@ -85,26 +133,33 @@ object SignalNotificationHelper {
             "TP1 ${formatPrice(signal.tp1, signal.symbol)} | " +
             "TP2 ${formatPrice(signal.tp2, signal.symbol)}$tp3Text | R:R ${signal.rr}"
 
-        val notif = NotificationCompat.Builder(context, CHANNEL_SIGNALS)
+        val channelId = if (isSoundMuted) CHANNEL_SIGNALS_MUTED else CHANNEL_SIGNALS
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(if (isSoundMuted) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setSilent(isSoundMuted)
             .setContentIntent(createLaunchIntent(context))
-            .build()
+
+        if (!isSoundMuted && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            builder.setSound(customAlertSoundUri(context))
+            builder.setVibrate(longArrayOf(0L, 220L, 90L, 260L))
+        }
 
         val notifId = (signal.id.hashCode() and 0x7FFFFFFF).coerceAtLeast(2000)
-        NotificationManagerCompat.from(context).notify(notifId, notif)
+        NotificationManagerCompat.from(context).notify(notifId, builder.build())
     }
 
     fun showStatusUpdateNotification(
         context: Context,
         signal: TradingSignal,
-        newStatus: SignalStatus
+        newStatus: SignalStatus,
+        isSoundMuted: Boolean = false
     ) {
         if (!hasNotificationPermission(context)) return
 
@@ -124,23 +179,126 @@ object SignalNotificationHelper {
         }
         val body = "Result: ${formatPnlPercent(effectivePnl)} | Entry ${formatPrice(signal.entry, signal.symbol)} | ${signal.strategy}"
 
-        val notif = NotificationCompat.Builder(context, CHANNEL_SIGNALS)
+        val channelId = if (isSoundMuted) CHANNEL_SIGNALS_MUTED else CHANNEL_SIGNALS
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.mipmap.ic_launcher_round)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setPriority(if (isSoundMuted) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setSilent(isSoundMuted)
             .setContentIntent(createLaunchIntent(context))
-            .build()
+
+        if (!isSoundMuted && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            builder.setSound(customAlertSoundUri(context))
+            builder.setVibrate(longArrayOf(0L, 220L, 90L, 260L))
+        }
 
         val notifId = (("${signal.id}_${newStatus.name}").hashCode() and 0x7FFFFFFF).coerceAtLeast(3000)
-        NotificationManagerCompat.from(context).notify(notifId, notif)
+        NotificationManagerCompat.from(context).notify(notifId, builder.build())
     }
 
-    private fun hasNotificationPermission(context: Context): Boolean {
+    fun showTestAlertNotification(context: Context, isSoundMuted: Boolean) {
+        if (!hasNotificationPermission(context)) return
+        ensureChannels(context)
+        val channelId = if (isSoundMuted) CHANNEL_SIGNALS_MUTED else CHANNEL_SIGNALS
+        val builder = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(R.mipmap.ic_launcher_round)
+            .setContentTitle("Digital Vertex · Alert Test")
+            .setContentText("Background sound & popup alerts are working on this phone.")
+            .setPriority(if (isSoundMuted) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setAutoCancel(true)
+            .setSilent(isSoundMuted)
+            .setContentIntent(createLaunchIntent(context))
+
+        if (!isSoundMuted && Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            builder.setSound(customAlertSoundUri(context))
+        }
+
+        NotificationManagerCompat.from(context).notify(TEST_NOTIFICATION_ID, builder.build())
+    }
+
+    fun isChannelSoundActive(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+        ensureChannels(context)
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channel = manager.getNotificationChannel(CHANNEL_SIGNALS) ?: return true
+        return channel.importance >= NotificationManager.IMPORTANCE_HIGH && channel.sound != null
+    }
+
+    fun isRingerNormal(context: Context): Boolean {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+        return am.ringerMode == AudioManager.RINGER_MODE_NORMAL
+    }
+
+    fun inspectDiagnostics(context: Context): NotificationDiagnostics {
+        ensureChannels(context)
+        val hasPerm = hasNotificationPermission(context)
+        val areEnabled = NotificationManagerCompat.from(context).areNotificationsEnabled()
+        var blocked = false
+        var soundMuted = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val ch = manager.getNotificationChannel(CHANNEL_SIGNALS)
+            if (ch != null) {
+                blocked = ch.importance == NotificationManager.IMPORTANCE_NONE
+                soundMuted = ch.importance < NotificationManager.IMPORTANCE_DEFAULT || ch.sound == null
+            }
+        }
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+
+        return NotificationDiagnostics(
+            hasNotificationPermission(context),
+            areEnabled,
+            blocked,
+            soundMuted,
+            isRingerNormal(context),
+            ignoringBattery
+        ).copy(hasPermission = hasPerm)
+    }
+
+    fun openNotificationSettings(context: Context) {
+        ensureChannels(context)
+        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL_SIGNALS)
+            }
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+        }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        runCatching { context.startActivity(intent) }.onFailure {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
+    }
+
+    fun openBatteryOptimizationSettings(context: Context) {
+        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(fallback) }
+        }
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
         return ContextCompat.checkSelfPermission(
             context,

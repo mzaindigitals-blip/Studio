@@ -1,14 +1,21 @@
 package com.example
 
+import com.example.model.ConnectionMode
+import com.example.model.CustomFirebaseConfig
+import com.example.model.DeskConfig
 import com.example.model.HistoryDayBucket
 import com.example.model.MemberAccessStatus
 import com.example.model.SignalSide
 import com.example.model.SignalStatus
+import com.example.model.TeamMember
 import com.example.model.TradingSignal
 import com.example.model.calculateTradeStats
 import com.example.model.classifyDayBucket
 import com.example.model.computeActiveTradingSession
+import com.example.model.formatExpirySummary
 import com.example.model.formatPrice
+import com.example.service.NotificationDiagnostics
+import com.example.service.SignalAlertDispatcher
 import com.example.ui.components.CalculatorInstrument
 import com.example.ui.components.calculateRiskAndLotSize
 import com.example.ui.theme.DeskThemeId
@@ -204,5 +211,61 @@ class DeskLogicUnitTest {
             assertNotEquals(dark.background, light.background)
             assertNotEquals(dark.textPrimary, light.textPrimary)
         }
+    }
+
+    @Test
+    fun notificationDiagnostics_flagsAnySoundOrBatteryBlocker() {
+        val healthy = NotificationDiagnostics(
+            hasPermission = true,
+            areNotificationsEnabled = true,
+            isSignalChannelBlocked = false,
+            isChannelSoundMuted = false,
+            isRingerNormal = true,
+            isIgnoringBatteryOptimizations = true
+        )
+        assertFalse(healthy.hasAnyBlocker)
+
+        assertTrue(healthy.copy(isChannelSoundMuted = true).hasAnyBlocker)
+        assertTrue(healthy.copy(isIgnoringBatteryOptimizations = false).hasAnyBlocker)
+        assertTrue(healthy.copy(hasPermission = false).hasAnyBlocker)
+        assertTrue(healthy.copy(isSignalChannelBlocked = true).hasAnyBlocker)
+    }
+
+    @Test
+    fun signalAlertDispatcher_buildsDistinctConfigKeys() {
+        val cfgA = CustomFirebaseConfig(databaseURL = "https://desk-a-default-rtdb.firebaseio.com")
+        val cfgB = CustomFirebaseConfig(databaseURL = "https://desk-b-default-rtdb.firebaseio.com")
+        val keyA = SignalAlertDispatcher.buildConfigKey(ConnectionMode.CUSTOM_RTDB, cfgA)
+        val keyB = SignalAlertDispatcher.buildConfigKey(ConnectionMode.CUSTOM_RTDB, cfgB)
+        assertNotEquals(keyA, keyB)
+        assertTrue(keyA.contains("CUSTOM_RTDB"))
+    }
+
+    @Test
+    fun teamMemberExpiry_enforcesValidityAndFormatsDuration() {
+        val now = 1_770_000_000_000L
+        val unlimited = TeamMember(deviceId = "DVX-1", status = MemberAccessStatus.ACTIVE.name, expiresAtMillis = 0L)
+        assertFalse(unlimited.isExpired(now))
+        assertEquals(MemberAccessStatus.ACTIVE, unlimited.effectiveStatus(now))
+        assertEquals("Unlimited", formatExpirySummary(0L, now))
+
+        val validMember = unlimited.copy(expiresAtMillis = now + 3L * 86_400_000L + 5L * 3_600_000L)
+        assertFalse(validMember.isExpired(now))
+        assertEquals(MemberAccessStatus.ACTIVE, validMember.effectiveStatus(now))
+        assertEquals("3d 5h left", formatExpirySummary(validMember.expiresAtMillis, now))
+
+        val expiredMember = unlimited.copy(expiresAtMillis = now - 60_000L)
+        assertTrue(expiredMember.isExpired(now))
+        assertEquals(MemberAccessStatus.EXPIRED, expiredMember.effectiveStatus(now))
+        assertFalse(expiredMember.effectiveStatus(now).canReceiveSignals)
+        assertEquals("Expired", formatExpirySummary(expiredMember.expiresAtMillis, now))
+    }
+
+    @Test
+    fun deskConfig_ecoPollingModeDefaultsToFalseAndTogglesCleanly() {
+        val defaultCfg = DeskConfig()
+        assertFalse(defaultCfg.ecoPollingMode)
+        val ecoCfg = defaultCfg.copy(ecoPollingMode = true)
+        assertTrue(ecoCfg.ecoPollingMode)
     }
 }

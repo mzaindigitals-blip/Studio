@@ -8,6 +8,7 @@ enum class MemberAccessStatus(val label: String) {
     ACTIVE("ACTIVE"),
     PENDING("PENDING"),
     PAUSED("PAUSED"),
+    EXPIRED("EXPIRED"),
     BLOCKED("BLOCKED");
 
     val canReceiveSignals: Boolean
@@ -27,6 +28,7 @@ data class TeamMember(
     val status: String = MemberAccessStatus.ACTIVE.name,
     val joinedAt: Long = 0L,
     val lastSeenAt: Long = 0L,
+    val expiresAtMillis: Long = 0L,
     val appVersion: String = "1.0"
 ) {
     val parsedStatus: MemberAccessStatus
@@ -34,11 +36,41 @@ data class TeamMember(
 
     val isRecentlyOnline: Boolean
         get() = lastSeenAt > 0L && (System.currentTimeMillis() - lastSeenAt) <= 10 * 60_000L
+
+    fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean {
+        return expiresAtMillis > 0L && nowMillis >= expiresAtMillis
+    }
+
+    fun effectiveStatus(nowMillis: Long = System.currentTimeMillis()): MemberAccessStatus {
+        val base = parsedStatus
+        return if (base == MemberAccessStatus.ACTIVE && isExpired(nowMillis)) {
+            MemberAccessStatus.EXPIRED
+        } else {
+            base
+        }
+    }
+}
+
+fun formatExpirySummary(
+    expiresAtMillis: Long,
+    nowMillis: Long = System.currentTimeMillis()
+): String {
+    if (expiresAtMillis <= 0L) return "Unlimited"
+    val remMillis = expiresAtMillis - nowMillis
+    if (remMillis <= 0L) return "Expired"
+    val days = remMillis / 86_400_000L
+    val hours = (remMillis % 86_400_000L) / 3_600_000L
+    return when {
+        days >= 1L && hours > 0L -> "${days}d ${hours}h left"
+        days >= 1L -> "${days}d left"
+        else -> "${hours.coerceAtLeast(1L)}h left"
+    }
 }
 
 data class DeskConfig(
     val announcement: String = "",
     val requireApproval: Boolean = false,
+    val ecoPollingMode: Boolean = false,
     val updatedAt: Long = 0L
 )
 

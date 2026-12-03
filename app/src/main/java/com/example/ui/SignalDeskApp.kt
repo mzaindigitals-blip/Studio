@@ -38,6 +38,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -55,7 +56,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -69,7 +73,10 @@ import com.example.data.SoundAlertPlayer
 import com.example.data.authStateFlow
 import com.example.model.ConnectionMode
 import com.example.model.TradingSignal
+import com.example.service.MonitorWatchdogReceiver
 import com.example.service.SignalMonitorService
+import com.example.service.SignalNotificationHelper
+import com.example.service.SignalSyncJobService
 import com.example.ui.components.FirebaseSetupModal
 import com.example.ui.components.LotSizeCalculatorBottomSheet
 import com.example.ui.components.OwnerPinUnlockDialog
@@ -224,10 +231,21 @@ private fun SignalDeskScaffold(
     var shareCardSignal by remember { mutableStateOf<TradingSignal?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var hasPromptedNotifPermission by remember { mutableStateOf(false) }
+    var notificationDiagnostics by remember {
+        mutableStateOf(SignalNotificationHelper.inspectDiagnostics(context))
+    }
+
+    LaunchedEffect(Unit) {
+        SignalNotificationHelper.ensureChannels(context)
+        notificationDiagnostics = SignalNotificationHelper.inspectDiagnostics(context)
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        notificationDiagnostics = SignalNotificationHelper.inspectDiagnostics(context)
         if (granted) {
             viewModel.setBackgroundAlertsEnabled(true)
         } else {
@@ -249,6 +267,7 @@ private fun SignalDeskScaffold(
                 if (hasPermission) {
                     viewModel.setBackgroundAlertsEnabled(true)
                 } else {
+                    hasPromptedNotifPermission = true
                     notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                 }
             } else {
@@ -261,10 +280,41 @@ private fun SignalDeskScaffold(
         val canMonitorCustom = uiState.connectionMode == ConnectionMode.CUSTOM_RTDB ||
             uiState.connectionMode == ConnectionMode.CUSTOM_FIRESTORE
         if (uiState.backgroundAlertsEnabled && canMonitorCustom) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !SignalNotificationHelper.hasNotificationPermission(context) &&
+                !hasPromptedNotifPermission
+            ) {
+                hasPromptedNotifPermission = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
             runCatching { SignalMonitorService.start(context) }
+            SignalSyncJobService.schedulePeriodic(context)
+            MonitorWatchdogReceiver.scheduleNextWatchdog(context)
         } else {
             runCatching { SignalMonitorService.stop(context) }
+            SignalSyncJobService.cancelScheduled(context)
+            MonitorWatchdogReceiver.cancelWatchdog(context)
         }
+        notificationDiagnostics = SignalNotificationHelper.inspectDiagnostics(context)
+    }
+
+    DisposableEffect(lifecycleOwner, uiState.backgroundAlertsEnabled, uiState.connectionMode) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationDiagnostics = SignalNotificationHelper.inspectDiagnostics(context)
+                val canMonitorCustom = uiState.connectionMode == ConnectionMode.CUSTOM_RTDB ||
+                    uiState.connectionMode == ConnectionMode.CUSTOM_FIRESTORE
+                if (uiState.backgroundAlertsEnabled && canMonitorCustom) {
+                    if (!SignalMonitorService.isRunning) {
+                        MonitorWatchdogReceiver.tryReviveMonitorService(context)
+                    }
+                    SignalSyncJobService.schedulePeriodic(context)
+                    MonitorWatchdogReceiver.scheduleNextWatchdog(context)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(viewModel) {
@@ -471,10 +521,33 @@ private fun SignalDeskScaffold(
                             DeskTab.DESK_ADMIN -> {
                                 BridgeAndSettingsScreen(
                                     uiState = uiState,
+                                    notificationDiagnostics = notificationDiagnostics,
                                     onOpenFirebaseSetup = { showFirebaseModal = true },
                                     onLoadDemoMode = { viewModel.loadDemoMode(resetData = true) },
-                                    onTestSound = viewModel::testSoundAlert,
+                                    onTestSound = {
+                                        viewModel.testSoundAlert()
+                                        if (SignalNotificationHelper.hasNotificationPermission(context)) {
+                                            SignalNotificationHelper.showTestAlertNotification(
+                                                context = context,
+                                                isSoundMuted = uiState.isSoundMuted
+                                            )
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Test alert & sound sent to status bar")
+                                            }
+                                        } else {
+                                            scope.launch {
+                                                snackbarHostState.showSnackbar("Allow Notifications permission to see background popup")
+                                            }
+                                        }
+                                        notificationDiagnostics = SignalNotificationHelper.inspectDiagnostics(context)
+                                    },
                                     onToggleBackgroundAlerts = handleToggleBackgroundAlerts,
+                                    onOpenNotificationSettings = {
+                                        SignalNotificationHelper.openNotificationSettings(context)
+                                    },
+                                    onOpenBatterySettings = {
+                                        SignalNotificationHelper.openBatteryOptimizationSettings(context)
+                                    },
                                     onRestoreClearedFeed = viewModel::restoreClearedFeed,
                                     onSelectTheme = viewModel::setThemeId,
                                     onSetLightMode = viewModel::setLightMode,
@@ -489,9 +562,12 @@ private fun SignalDeskScaffold(
                                     onPruneOldSignals = { viewModel.pruneOldSignals(35) },
                                     onRefreshTeamMembers = viewModel::refreshTeamMembers,
                                     onUpdateMemberStatus = viewModel::updateTeamMemberStatus,
+                                    onExtendMemberExpiry = viewModel::extendMemberExpiry,
+                                    onClearMemberExpiry = viewModel::clearMemberExpiry,
                                     onRemoveTeamMember = viewModel::removeTeamMember,
                                     onPublishAnnouncement = viewModel::publishDeskAnnouncement,
                                     onSetRequireMemberApproval = viewModel::setRequireMemberApproval,
+                                    onToggleEcoPollingMode = viewModel::setEcoPollingMode,
                                     onToggleAutoTrackTpSl = viewModel::setAutoTrackTpSlEnabled,
                                     onToggleAutoSaveCards = viewModel::setAutoSaveCardImages,
                                     onToggleShowManualButtons = viewModel::setShowManualStatusButtons,

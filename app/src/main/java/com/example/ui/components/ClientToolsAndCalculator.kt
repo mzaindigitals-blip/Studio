@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.EventBusy
 import androidx.compose.material.icons.rounded.HourglassTop
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
@@ -280,6 +281,12 @@ fun MemberAccessGateCard(
             colors.goldAccent,
             "Signal Access Paused",
             "Live signal notifications and stream have been temporarily paused for your device ($deviceId) by Digital Vertex Admin."
+        )
+        MemberAccessStatus.EXPIRED -> Quadruple(
+            Icons.Rounded.EventBusy,
+            colors.crimsonSell,
+            "Plan Validity Expired",
+            "Your Digital Vertex access plan ($memberName · $deviceId) has expired. Contact Muhammad Zain to renew your validity, then tap Check Access Status."
         )
         MemberAccessStatus.BLOCKED -> Quadruple(
             Icons.Rounded.Block,
