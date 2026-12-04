@@ -44,6 +44,7 @@ data class PersistedDeskPreferences(
     val cachedMemberStatus: MemberAccessStatus = MemberAccessStatus.ACTIVE,
     val memberExpiresAtMillis: Long = 0L,
     val ecoModeEnabled: Boolean = false,
+    val lastBackgroundSyncMillis: Long = 0L,
     val notifiedSignalsStateKey: String = "",
     val notifiedSignalStatuses: Map<String, String> = emptyMap()
 ) {
@@ -93,6 +94,7 @@ class ConfigPreferencesStore(private val context: Context) {
         val CACHED_MEMBER_STATUS = stringPreferencesKey("cached_member_status")
         val MEMBER_EXPIRES_AT_MS = longPreferencesKey("member_expires_at_ms_v1")
         val ECO_MODE_ENABLED = booleanPreferencesKey("eco_mode_enabled_v1")
+        val LAST_BG_SYNC_MS = longPreferencesKey("last_bg_sync_ms_v1")
         val NOTIFIED_SIGNALS_CONFIG_KEY = stringPreferencesKey("notified_signals_config_key_v1")
         val NOTIFIED_SIGNAL_STATUSES_JSON = stringPreferencesKey("notified_signal_statuses_json_v1")
     }
@@ -131,6 +133,7 @@ class ConfigPreferencesStore(private val context: Context) {
                 cachedMemberStatus = MemberAccessStatus.fromRaw(prefs[Keys.CACHED_MEMBER_STATUS]),
                 memberExpiresAtMillis = prefs[Keys.MEMBER_EXPIRES_AT_MS] ?: 0L,
                 ecoModeEnabled = prefs[Keys.ECO_MODE_ENABLED] ?: false,
+                lastBackgroundSyncMillis = prefs[Keys.LAST_BG_SYNC_MS] ?: 0L,
                 notifiedSignalsStateKey = prefs[Keys.NOTIFIED_SIGNALS_CONFIG_KEY] ?: "",
                 notifiedSignalStatuses = decodeNotifiedMap(prefs[Keys.NOTIFIED_SIGNAL_STATUSES_JSON])
             )
@@ -337,6 +340,15 @@ class ConfigPreferencesStore(private val context: Context) {
     suspend fun setEcoModeEnabled(enabled: Boolean) {
         context.signalDeskDataStore.edit { prefs ->
             prefs[Keys.ECO_MODE_ENABLED] = enabled
+        }
+    }
+
+    suspend fun recordBackgroundSyncHeartbeat(nowMillis: Long = System.currentTimeMillis()) {
+        context.signalDeskDataStore.edit { prefs ->
+            val prev = prefs[Keys.LAST_BG_SYNC_MS] ?: 0L
+            if (nowMillis - prev >= 60_000L) {
+                prefs[Keys.LAST_BG_SYNC_MS] = nowMillis
+            }
         }
     }
 }

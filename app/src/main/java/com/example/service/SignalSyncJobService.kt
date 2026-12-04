@@ -38,8 +38,9 @@ class SignalSyncJobService : JobService() {
 
                 if (prefs.connectionMode == ConnectionMode.CUSTOM_RTDB && prefs.customConfig.hasDatabaseUrl) {
                     val repo = CustomFirebaseRepository(appContext)
-                    val res = repo.fetchRtdbSignalsOnce(prefs.customConfig.databaseURL, limit = 20)
+                    val res = repo.fetchRtdbSignalsOnce(prefs.customConfig.databaseURL, limit = 20, useEtagCache = true)
                     res.onSuccess { signals ->
+                        prefsStore.recordBackgroundSyncHeartbeat()
                         val canReceive = prefs.isAccessAllowedNow()
                         val configKey = SignalAlertDispatcher.buildConfigKey(
                             prefs.connectionMode,
@@ -58,6 +59,7 @@ class SignalSyncJobService : JobService() {
                     }
                 }
 
+                MonitorWatchdogReceiver.scheduleNextWatchdog(appContext)
                 if (!SignalMonitorService.isRunning) {
                     MonitorWatchdogReceiver.tryReviveMonitorService(appContext)
                 }

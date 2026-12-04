@@ -53,6 +53,7 @@ import com.example.model.TradingSignal
 import com.example.model.classifyDayBucket
 import com.example.model.formatPnlPercent
 import com.example.model.roundToTwoDecimals
+import com.example.model.shouldAppearInHistoryResults
 import com.example.ui.components.MemberAccessGateCard
 import com.example.ui.components.SignalCard
 import com.example.ui.theme.TabularMonoStyle
@@ -98,28 +99,29 @@ fun ActiveHistoryScreen(
         }
     }
 
-    val openTrades = remember(symbolScopedSignals) {
-        symbolScopedSignals.filter { it.parsedStatus.isOpen }
+    // History tab shows TP1_HIT, TP2_HIT, SL_HIT, CLOSED in Segment 0 so trades moved from Live appear immediately
+    val historyResultsAll = remember(symbolScopedSignals) {
+        symbolScopedSignals.filter { it.shouldAppearInHistoryResults() }
     }
 
-    val closedTradesAll = remember(symbolScopedSignals) {
-        symbolScopedSignals.filter { it.parsedStatus.isClosed }
+    val runningTrades = remember(symbolScopedSignals) {
+        symbolScopedSignals.filter { it.parsedStatus == SignalStatus.ACTIVE }
     }
 
-    val filteredClosedTrades = remember(closedTradesAll, uiState.historyRange) {
+    val filteredHistoryTrades = remember(historyResultsAll, uiState.historyRange) {
         val now = System.currentTimeMillis()
         when (uiState.historyRange) {
-            HistoryRange.TODAY -> closedTradesAll.filter {
+            HistoryRange.TODAY -> historyResultsAll.filter {
                 classifyDayBucket(it.effectiveTimestampMillis(), now) == HistoryDayBucket.TODAY
             }
-            HistoryRange.YESTERDAY -> closedTradesAll.filter {
+            HistoryRange.YESTERDAY -> historyResultsAll.filter {
                 classifyDayBucket(it.effectiveTimestampMillis(), now) == HistoryDayBucket.YESTERDAY
             }
-            HistoryRange.ALL_TIME -> closedTradesAll
+            HistoryRange.ALL_TIME -> historyResultsAll
         }
     }
 
-    val displayedTrades = if (uiState.activeHistorySegment == 0) openTrades else filteredClosedTrades
+    val displayedTrades = if (uiState.activeHistorySegment == 0) filteredHistoryTrades else runningTrades
     val showAdminCardActions = uiState.showManualStatusButtons &&
         (uiState.isAdminUnlocked || uiState.connectionMode == ConnectionMode.DEMO)
 
@@ -127,7 +129,7 @@ fun ActiveHistoryScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -136,29 +138,6 @@ fun ActiveHistoryScreen(
                     selected = uiState.activeHistorySegment == 0,
                     onClick = { onSelectSegment(0) },
                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
-                    colors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = colors.emeraldContainer,
-                        activeContentColor = colors.emeraldBuy,
-                        inactiveContainerColor = colors.surface,
-                        inactiveContentColor = colors.textSecondary
-                    ),
-                    modifier = Modifier.testTag("segment_active_trades")
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Spacer(modifier = Modifier.width(3.dp))
-                        Text("Active (${openTrades.size})", maxLines = 1)
-                    }
-                }
-
-                SegmentedButton(
-                    selected = uiState.activeHistorySegment == 1,
-                    onClick = { onSelectSegment(1) },
-                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = colors.goldContainer,
                         activeContentColor = colors.goldAccent,
@@ -174,7 +153,30 @@ fun ActiveHistoryScreen(
                             modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(3.dp))
-                        Text("History (${closedTradesAll.size})", maxLines = 1)
+                        Text("History (${historyResultsAll.size})", maxLines = 1)
+                    }
+                }
+
+                SegmentedButton(
+                    selected = uiState.activeHistorySegment == 1,
+                    onClick = { onSelectSegment(1) },
+                    shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                    colors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = colors.emeraldContainer,
+                        activeContentColor = colors.emeraldBuy,
+                        inactiveContainerColor = colors.surface,
+                        inactiveContentColor = colors.textSecondary
+                    ),
+                    modifier = Modifier.testTag("segment_active_trades")
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text("Running (${runningTrades.size})", maxLines = 1)
                     }
                 }
             }
@@ -192,12 +194,12 @@ fun ActiveHistoryScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.CleaningServices,
-                        contentDescription = "Clear Active & History",
+                        contentDescription = "Clear History",
                         tint = colors.goldAccent,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Clear", style = MaterialTheme.typography.labelMedium)
+                    Text("Clear All", style = MaterialTheme.typography.labelMedium)
                 }
             } else if (uiState.clearedHistoryCount > 0) {
                 TextButton(
@@ -209,7 +211,7 @@ fun ActiveHistoryScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Restore,
-                        contentDescription = "Restore cleared Active & History",
+                        contentDescription = "Restore cleared History",
                         tint = colors.emeraldBuy,
                         modifier = Modifier.size(14.dp)
                     )
@@ -232,7 +234,7 @@ fun ActiveHistoryScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (uiState.activeHistorySegment == 1) {
+            if (uiState.activeHistorySegment == 0) {
                 HistoryRange.entries.forEach { range ->
                     val selected = uiState.historyRange == range
                     FilterChip(
@@ -293,9 +295,9 @@ fun ActiveHistoryScreen(
 
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 340.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize()
         ) {
             if (uiState.memberAccessStatus != MemberAccessStatus.ACTIVE && !uiState.isAdminUnlocked) {
@@ -308,12 +310,12 @@ fun ActiveHistoryScreen(
                     )
                 }
             } else {
-                if (uiState.activeHistorySegment == 1 && filteredClosedTrades.isNotEmpty()) {
+                if (uiState.activeHistorySegment == 0 && filteredHistoryTrades.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         HistorySummaryStrip(
                             rangeLabel = uiState.historyRange.label,
                             symbolLabel = uiState.historySymbolFilter,
-                            trades = filteredClosedTrades
+                            trades = filteredHistoryTrades
                         )
                     }
                 }
@@ -331,7 +333,7 @@ fun ActiveHistoryScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
                                 Icon(
-                                    imageVector = if (uiState.activeHistorySegment == 0) {
+                                    imageVector = if (uiState.activeHistorySegment == 1) {
                                         Icons.Rounded.PlayArrow
                                     } else {
                                         Icons.Rounded.History
@@ -344,13 +346,13 @@ fun ActiveHistoryScreen(
                                 Text(
                                     text = when {
                                         uiState.clearedHistoryCount > 0 && uiState.visibleHistorySignals.isEmpty() ->
-                                            "Active & History cleared locally"
+                                            "History cleared locally"
                                         uiState.historySymbolFilter != "ALL" ->
                                             "No ${uiState.historySymbolFilter} trades in this view"
-                                        uiState.activeHistorySegment == 0 ->
-                                            "No open trades right now"
+                                        uiState.activeHistorySegment == 1 ->
+                                            "No running trades right now"
                                         else ->
-                                            "No closed trades for ${uiState.historyRange.label}"
+                                            "No TP / SL hits for ${uiState.historyRange.label}"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.textPrimary,
@@ -363,10 +365,10 @@ fun ActiveHistoryScreen(
                                             "New trades and TP/SL updates will appear here automatically."
                                         uiState.historySymbolFilter != "ALL" ->
                                             "Switch pair filter back to ALL PAIRS or pick All Time."
-                                        uiState.activeHistorySegment == 0 ->
-                                            "Active and TP1_HIT positions appear here automatically."
+                                        uiState.activeHistorySegment == 1 ->
+                                            "Active running trades appear here until TP1 or SL hits."
                                         else ->
-                                            "Completed TP2, SL, and closed signals will be logged here."
+                                            "As soon as TP1, TP2, or SL hits on a live signal, it moves here automatically."
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = colors.textSecondary,
@@ -394,7 +396,8 @@ fun ActiveHistoryScreen(
                 } else {
                     items(
                         items = displayedTrades,
-                        key = { it.id.ifBlank { "${it.symbol}_${it.timestamp}" } }
+                        key = { it.id.ifBlank { "${it.symbol}_${it.timestamp}" } },
+                        contentType = { "signal_card" }
                     ) { signal ->
                         SignalCard(
                             signal = signal,
@@ -404,7 +407,11 @@ fun ActiveHistoryScreen(
                             onUpdateStatus = { newStatus -> onUpdateStatus(signal, newStatus) },
                             onDismissNew = { onDismissNew(signal.id) },
                             themeKey = "${uiState.themeId.name}_${uiState.isLightMode}",
-                            livePrice = uiState.livePrices[signal.symbol.uppercase(Locale.US)],
+                            livePrice = if (uiState.autoTrackTpSlEnabled && signal.parsedStatus.isOpen) {
+                                uiState.livePrices[signal.symbol.uppercase(Locale.US)]
+                            } else {
+                                null
+                            },
                             showLiveReferencePrice = uiState.autoTrackTpSlEnabled,
                             onSaveCard = { cardType -> onSaveCard(signal, cardType) },
                             onShareCard = { onShareCard(signal) },

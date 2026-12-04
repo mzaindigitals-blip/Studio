@@ -16,7 +16,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
- * Revives SignalMonitorService and performs a fast REST signal check on:
+ * Revives SignalMonitorService and performs a wake-locked REST signal check on:
  * - Phone reboot (BOOT_COMPLETED / QUICKBOOT_POWERON)
  * - App update (MY_PACKAGE_REPLACED)
  * - Recent Apps "Clear All" task removal or periodic Doze watchdog alarm
@@ -26,6 +26,13 @@ class MonitorWatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val pendingResult = goAsync()
         val appContext = context.applicationContext
+        val pm = appContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val wakeLock = runCatching {
+            pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DigitalVertex:WatchdogSync")?.apply {
+                setReferenceCounted(false)
+                acquire(25_000L)
+            }
+        }.getOrNull()
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
@@ -46,8 +53,9 @@ class MonitorWatchdogReceiver : BroadcastReceiver() {
 
                 if (prefs.connectionMode == ConnectionMode.CUSTOM_RTDB && prefs.customConfig.hasDatabaseUrl) {
                     val repo = CustomFirebaseRepository(appContext)
-                    repo.fetchRtdbSignalsOnce(prefs.customConfig.databaseURL, limit = 20)
+                    repo.fetchRtdbSignalsOnce(prefs.customConfig.databaseURL, limit = 20, useEtagCache = true)
                         .onSuccess { signals ->
+                            prefsStore.recordBackgroundSyncHeartbeat()
                             val canReceive = prefs.isAccessAllowedNow()
                             val configKey = SignalAlertDispatcher.buildConfigKey(
                                 prefs.connectionMode,
@@ -72,6 +80,9 @@ class MonitorWatchdogReceiver : BroadcastReceiver() {
             } catch (e: Exception) {
                 Log.w("MonitorWatchdog", "Watchdog check failed: ${e.message}")
             } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                }
                 pendingResult.finish()
             }
         }
@@ -80,14 +91,14 @@ class MonitorWatchdogReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_WATCHDOG_CHECK = "com.example.action.WATCHDOG_CHECK"
         private const val REQUEST_CODE = 4042
-        private const val WATCHDOG_INTERVAL_MS = 5 * 60_000L
+        private const val WATCHDOG_INTERVAL_MS = 3 * 60_000L
 
         fun tryReviveMonitorService(context: Context) {
             runCatching {
                 SignalMonitorService.start(context)
             }.onFailure { err ->
                 // On Android 12+ if battery optimization is active and app was swiped away,
-                // startForegroundService from background may be deferred while JobScheduler/Alarm REST continues safely.
+                // startForegroundService from background may be deferred while Alarm/Job REST continues safely.
                 Log.d("MonitorWatchdog", "FGS start deferred by OS (${err.javaClass.simpleName}); REST watchdog remains active")
             }
         }

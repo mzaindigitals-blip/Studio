@@ -487,6 +487,7 @@ fun BridgeAndSettingsScreen(
 
                     AlertAndBatteryHealthPanel(
                         diagnostics = notificationDiagnostics,
+                        lastBackgroundSyncMillis = uiState.lastBackgroundSyncMillis,
                         onOpenNotificationSettings = onOpenNotificationSettings,
                         onOpenBatterySettings = onOpenBatterySettings,
                         onRequestPermission = {
@@ -1094,6 +1095,7 @@ private fun CodeGuideCard(
 @Composable
 private fun AlertAndBatteryHealthPanel(
     diagnostics: NotificationDiagnostics,
+    lastBackgroundSyncMillis: Long = 0L,
     onOpenNotificationSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onRequestPermission: () -> Unit
@@ -1104,6 +1106,18 @@ private fun AlertAndBatteryHealthPanel(
         !diagnostics.isSignalChannelBlocked &&
         !diagnostics.isChannelSoundMuted
     val batteryReady = diagnostics.isIgnoringBatteryOptimizations
+    val lastSyncText = remember(lastBackgroundSyncMillis) {
+        if (lastBackgroundSyncMillis <= 0L) {
+            "Waiting for first background check"
+        } else {
+            val mins = ((System.currentTimeMillis() - lastBackgroundSyncMillis).coerceAtLeast(0L)) / 60_000L
+            when {
+                mins < 1L -> "Last background check: just now"
+                mins < 60L -> "Last background check: ${mins}m ago"
+                else -> "Last background check: ${mins / 60L}h ago"
+            }
+        }
+    }
 
     Surface(
         shape = RoundedCornerShape(10.dp),
@@ -1122,11 +1136,22 @@ private fun AlertAndBatteryHealthPanel(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(
-                text = "Alert & Battery Health Check",
-                style = MaterialTheme.typography.labelLarge,
-                color = colors.textPrimary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Alert & Battery Health Check",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = colors.textPrimary
+                )
+                Text(
+                    text = lastSyncText,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = colors.emeraldBuy
+                )
+            }
 
             // Sound & Permission Row
             Row(

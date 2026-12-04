@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Calculate
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudQueue
 import androidx.compose.material.icons.rounded.FilterListOff
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Today
@@ -47,12 +48,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.model.ConnectionMode
 import com.example.model.ConnectionStatus
 import com.example.model.MemberAccessStatus
 import com.example.model.SignalSide
 import com.example.model.SignalStatus
 import com.example.model.TradingSignal
+import com.example.service.NotificationDiagnostics
 import com.example.ui.components.AnnouncementBannerCard
 import com.example.ui.components.MemberAccessGateCard
 import com.example.ui.components.SignalCard
@@ -67,6 +70,7 @@ import java.util.Locale
 @Composable
 fun LiveSignalsScreen(
     uiState: TradingDeskUiState,
+    notificationDiagnostics: NotificationDiagnostics = NotificationDiagnostics(),
     onSelectSideFilter: (SideFilter) -> Unit,
     onSelectSymbolFilter: (String) -> Unit,
     onSetLiveTodayOnly: (Boolean) -> Unit,
@@ -78,6 +82,7 @@ fun LiveSignalsScreen(
     onLoadDemoMode: () -> Unit,
     onOpenRiskCalculator: () -> Unit = {},
     onRefreshTeamSync: () -> Unit = {},
+    onFixAlertSetup: () -> Unit = {},
     onSaveCard: (TradingSignal, ShareCardType) -> Unit = { _, _ -> },
     onShareCard: (TradingSignal) -> Unit = {},
     onCopyPrice: (String, String) -> Unit = { _, _ -> },
@@ -115,7 +120,7 @@ fun LiveSignalsScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 16.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Row(
@@ -305,13 +310,25 @@ fun LiveSignalsScreen(
         // Feed Content
         LazyVerticalGrid(
             columns = GridCells.Adaptive(minSize = 340.dp),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxSize()
         ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
                 TradingSessionStrip()
+            }
+
+            if (uiState.connectionStatus == ConnectionStatus.FIREBASE_LIVE &&
+                (!uiState.backgroundAlertsEnabled || notificationDiagnostics.hasAnyBlocker)
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                    AlertSetupQuickFixBanner(
+                        backgroundAlertsEnabled = uiState.backgroundAlertsEnabled,
+                        diagnostics = notificationDiagnostics,
+                        onFixNow = onFixAlertSetup
+                    )
+                }
             }
 
             if (uiState.deskConfig.announcement.isNotBlank()) {
@@ -392,7 +409,8 @@ fun LiveSignalsScreen(
                         } else {
                             items(
                                 items = filteredSignals,
-                                key = { it.id.ifBlank { "${it.symbol}_${it.timestamp}" } }
+                                key = { it.id.ifBlank { "${it.symbol}_${it.timestamp}" } },
+                                contentType = { "signal_card" }
                             ) { signal ->
                                 SignalCard(
                                     signal = signal,
@@ -402,7 +420,11 @@ fun LiveSignalsScreen(
                                     onUpdateStatus = { newStatus -> onUpdateStatus(signal, newStatus) },
                                     onDismissNew = { onDismissNew(signal.id) },
                                     themeKey = "${uiState.themeId.name}_${uiState.isLightMode}",
-                                    livePrice = uiState.livePrices[signal.symbol.uppercase(Locale.US)],
+                                    livePrice = if (uiState.autoTrackTpSlEnabled) {
+                                        uiState.livePrices[signal.symbol.uppercase(Locale.US)]
+                                    } else {
+                                        null
+                                    },
                                     showLiveReferencePrice = uiState.autoTrackTpSlEnabled,
                                     onSaveCard = { cardType -> onSaveCard(signal, cardType) },
                                     onShareCard = { onShareCard(signal) },
@@ -532,10 +554,10 @@ private fun EmptySignalsCard(
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = when {
-                    hasActiveFilters -> "No signals match current filters"
-                    clearedCount > 0 -> "Signal feed cleared — ready for new alerts"
-                    liveTodayOnly && hiddenOlderCount > 0 -> "New trading day — 0 signals pushed today yet"
-                    else -> "Listening for live bot signals"
+                    hasActiveFilters -> "No running signals match filters"
+                    clearedCount > 0 -> "Live signal feed cleared — ready for new alerts"
+                    liveTodayOnly && hiddenOlderCount > 0 -> "No active running trades today"
+                    else -> "No active trades right now"
                 },
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.textPrimary,
@@ -544,10 +566,10 @@ private fun EmptySignalsCard(
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = when {
-                    hasActiveFilters -> "Reset BUY/SELL or pair filters to view available setups."
-                    clearedCount > 0 -> "New signals from Muhammad Zain's bot will appear here immediately with sound & notification alerts."
-                    liveTodayOnly && hiddenOlderCount > 0 -> "Yesterday's $hiddenOlderCount older signals are safely archived in Active & History. Tap below to inspect them."
-                    else -> "Signals pushed by Muhammad Zain's VPS bot will stream here live in real time."
+                    hasActiveFilters -> "Reset BUY/SELL or pair filters to view active trades."
+                    clearedCount > 0 -> "New ACTIVE signals from Muhammad Zain's bot will appear here immediately with sound & notification alerts."
+                    liveTodayOnly && hiddenOlderCount > 0 -> "$hiddenOlderCount earlier active setups are hidden by Today filter, and completed TP/SL trades are in History."
+                    else -> "Only live ACTIVE setups appear here. Once TP1 or SL hits, completed trades move automatically to the History tab."
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.textSecondary,
@@ -639,6 +661,89 @@ private fun ErrorEmptyStateCard(
                 ) {
                     Text("Load Demo Mode")
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AlertSetupQuickFixBanner(
+    backgroundAlertsEnabled: Boolean,
+    diagnostics: NotificationDiagnostics,
+    onFixNow: () -> Unit
+) {
+    val colors = TerminalTheme.colors
+    val title = when {
+        !diagnostics.hasPermission || !diagnostics.areNotificationsEnabled ->
+            "Allow Notifications for live alerts"
+        diagnostics.isSignalChannelBlocked || diagnostics.isChannelSoundMuted ->
+            "Turn ON Notification Sound & Pop-up"
+        !backgroundAlertsEnabled ->
+            "Enable 24/7 Background Alerts"
+        !diagnostics.isIgnoringBatteryOptimizations ->
+            "Set Battery -> Unrestricted for overnight alerts"
+        else -> "Optimize background notifications"
+    }
+    val subtitle = when {
+        !diagnostics.isIgnoringBatteryOptimizations &&
+            diagnostics.hasPermission &&
+            diagnostics.areNotificationsEnabled ->
+            "Prevents phone sleep from stopping signals after hours idle"
+        else ->
+            "1-tap fix so signals + sound arrive even when app stays closed"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = colors.goldContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, colors.goldAccent.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("home_alert_fix_banner")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.NotificationsActive,
+                contentDescription = null,
+                tint = colors.goldAccent,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                    color = colors.textPrimary,
+                    maxLines = 1
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp),
+                    color = colors.textSecondary,
+                    maxLines = 1
+                )
+            }
+            Button(
+                onClick = onFixNow,
+                shape = RoundedCornerShape(8.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.goldAccent,
+                    contentColor = colors.background
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .height(32.dp)
+                    .testTag("home_alert_fix_button")
+            ) {
+                Text(
+                    text = "Fix Now",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold)
+                )
             }
         }
     }

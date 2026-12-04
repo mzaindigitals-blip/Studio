@@ -65,7 +65,7 @@ class SoundAlertPlayer {
         val audioTrack = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION_EVENT)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build()
             )
@@ -80,11 +80,14 @@ class SoundAlertPlayer {
             .setTransferMode(AudioTrack.MODE_STATIC)
             .build()
 
-        audioTrack.write(buffer, 0, buffer.size)
-        audioTrack.play()
-        Thread.sleep(460)
-        audioTrack.stop()
-        audioTrack.release()
+        try {
+            audioTrack.write(buffer, 0, buffer.size)
+            audioTrack.play()
+            Thread.sleep(460)
+        } finally {
+            runCatching { audioTrack.stop() }
+            runCatching { audioTrack.release() }
+        }
     }
 
     private fun playFallbackTone() {

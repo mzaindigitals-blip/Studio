@@ -23,6 +23,7 @@ import com.example.model.TradingSignal
 import com.example.model.calculateTradeStats
 import com.example.model.classifyDayBucket
 import com.example.model.formatPnlPercent
+import com.example.model.shouldAppearInLiveFeed
 import com.example.service.SignalAlertDispatcher
 import com.example.ui.theme.DeskThemeId
 import com.example.util.ShareCardType
@@ -91,6 +92,7 @@ data class TradingDeskUiState(
     val memberAccessStatus: MemberAccessStatus = MemberAccessStatus.ACTIVE,
     val memberExpiresAtMillis: Long = 0L,
     val ecoModeEnabled: Boolean = false,
+    val lastBackgroundSyncMillis: Long = 0L,
     val deskConfig: DeskConfig = DeskConfig(),
     val teamMembers: List<TeamMember> = emptyList(),
     val isLoadingMembers: Boolean = false,
@@ -162,6 +164,12 @@ class TradingDeskViewModel(
     init {
         viewModelScope.launch {
             prefsStore.ensureDeviceId()
+            val snapshot = prefsStore.readSnapshot()
+            if (snapshot.connectionMode == ConnectionMode.CUSTOM_RTDB ||
+                snapshot.connectionMode == ConnectionMode.CUSTOM_FIRESTORE
+            ) {
+                prefsStore.autoEnableBackgroundAlertsIfUnset()
+            }
         }
         startTeamSyncLoop()
         startMarketPriceWatcher()
@@ -414,12 +422,13 @@ class TradingDeskViewModel(
             .filter { it.isMeaningfulSignal() }
         val signalList = if (canReceiveSignals) rawSignals else emptyList()
 
-        val afterClearLive = signalList.filterNot { sig ->
+        val activeFeedSignals = signalList.filter { it.shouldAppearInLiveFeed() }
+        val afterClearLive = activeFeedSignals.filterNot { sig ->
             val ts = sig.effectiveTimestampMillis()
             (sig.id.isNotBlank() && sig.id in prefs.clearedLiveIds) ||
                 (prefs.clearedBeforeTimestamp > 0L && ts > 0L && ts <= prefs.clearedBeforeTimestamp)
         }
-        val clearedCount = (signalList.size - afterClearLive.size).coerceAtLeast(0)
+        val clearedCount = (activeFeedSignals.size - afterClearLive.size).coerceAtLeast(0)
 
         val visibleLive = if (prefs.liveTodayOnly) {
             afterClearLive.filter { sig ->
@@ -463,6 +472,7 @@ class TradingDeskViewModel(
             memberAccessStatus = effectiveMemberStatus,
             memberExpiresAtMillis = prefs.memberExpiresAtMillis,
             ecoModeEnabled = teamBundle.deskConfig.ecoPollingMode || prefs.ecoModeEnabled,
+            lastBackgroundSyncMillis = prefs.lastBackgroundSyncMillis,
             deskConfig = teamBundle.deskConfig,
             teamMembers = teamBundle.teamMembers,
             isLoadingMembers = teamBundle.isLoadingMembers,

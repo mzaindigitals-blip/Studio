@@ -14,6 +14,8 @@ import com.example.model.classifyDayBucket
 import com.example.model.computeActiveTradingSession
 import com.example.model.formatExpirySummary
 import com.example.model.formatPrice
+import com.example.model.shouldAppearInHistoryResults
+import com.example.model.shouldAppearInLiveFeed
 import com.example.service.NotificationDiagnostics
 import com.example.service.SignalAlertDispatcher
 import com.example.ui.components.CalculatorInstrument
@@ -267,5 +269,36 @@ class DeskLogicUnitTest {
         assertFalse(defaultCfg.ecoPollingMode)
         val ecoCfg = defaultCfg.copy(ecoPollingMode = true)
         assertTrue(ecoCfg.ecoPollingMode)
+    }
+
+    @Test
+    fun liveFeedVsHistory_routesTp1AndSlImmediatelyToHistory() {
+        val now = 1_770_000_000_000L
+        val active = TradingSignal(
+            id = "sig_active",
+            symbol = "XAUUSD",
+            entry = 2650.0,
+            sl = 2640.0,
+            tp1 = 2660.0,
+            status = SignalStatus.ACTIVE.name,
+            timestamp = now
+        )
+        val tp1 = active.copy(id = "sig_tp1", status = SignalStatus.TP1_HIT.name, pnlPercent = 1.2)
+        val tp2 = active.copy(id = "sig_tp2", status = SignalStatus.TP2_HIT.name, pnlPercent = 2.4)
+        val sl = active.copy(id = "sig_sl", status = SignalStatus.SL_HIT.name, pnlPercent = -1.0)
+        val closed = active.copy(id = "sig_closed", status = SignalStatus.CLOSED.name, pnlPercent = 0.0)
+
+        assertTrue(active.shouldAppearInLiveFeed())
+        assertFalse(active.shouldAppearInHistoryResults())
+
+        listOf(tp1, tp2, sl, closed).forEach { finished ->
+            assertFalse("${finished.id} must leave Live Feed", finished.shouldAppearInLiveFeed())
+            assertTrue("${finished.id} must appear in History", finished.shouldAppearInHistoryResults())
+        }
+
+        val stats = calculateTradeStats(listOf(active, tp1, tp2, sl, closed), nowMillis = now)
+        assertEquals(1L, stats.activeCount)
+        assertEquals(2L, stats.todayWins)
+        assertEquals(1L, stats.todayLosses)
     }
 }

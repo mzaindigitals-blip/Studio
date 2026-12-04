@@ -95,7 +95,7 @@ class SignalDeskUnitTest {
         )
 
         val stats = calculateTradeStats(signals, nowMillis = now)
-        assertEquals(2L, stats.activeCount) // ACTIVE + TP1_HIT
+        assertEquals(1L, stats.activeCount) // Strictly ACTIVE; TP1_HIT moves immediately to History
         assertEquals(1L, stats.todayWins)
         assertEquals(1L, stats.todayLosses)
         assertEquals(2.0, stats.todayNetPnl, 0.01)

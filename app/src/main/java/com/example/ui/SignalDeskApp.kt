@@ -486,6 +486,7 @@ private fun SignalDeskScaffold(
                             DeskTab.LIVE_SIGNALS -> {
                                 LiveSignalsScreen(
                                     uiState = uiState,
+                                    notificationDiagnostics = notificationDiagnostics,
                                     onSelectSideFilter = viewModel::setSideFilter,
                                     onSelectSymbolFilter = viewModel::setSymbolFilter,
                                     onSetLiveTodayOnly = viewModel::setLiveTodayOnly,
@@ -497,6 +498,31 @@ private fun SignalDeskScaffold(
                                     onLoadDemoMode = { viewModel.loadDemoMode(resetData = true) },
                                     onOpenRiskCalculator = { showRiskCalculatorSheet = true },
                                     onRefreshTeamSync = viewModel::refreshTeamSync,
+                                    onFixAlertSetup = {
+                                        when {
+                                            !notificationDiagnostics.hasPermission &&
+                                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                                                hasPromptedNotifPermission = true
+                                                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                            !notificationDiagnostics.areNotificationsEnabled ||
+                                                notificationDiagnostics.isSignalChannelBlocked ||
+                                                notificationDiagnostics.isChannelSoundMuted -> {
+                                                SignalNotificationHelper.openNotificationSettings(context)
+                                            }
+                                            !uiState.backgroundAlertsEnabled -> {
+                                                handleToggleBackgroundAlerts()
+                                            }
+                                            else -> {
+                                                SignalNotificationHelper.openBatteryOptimizationSettings(context)
+                                                scope.launch {
+                                                    snackbarHostState.showSnackbar(
+                                                        "Tap Battery -> select Unrestricted (also enable Autostart if shown)"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    },
                                     onSaveCard = saveCardDirectly,
                                     onShareCard = { shareCardSignal = it },
                                     onCopyPrice = copyPriceSnackbar
@@ -547,6 +573,11 @@ private fun SignalDeskScaffold(
                                     },
                                     onOpenBatterySettings = {
                                         SignalNotificationHelper.openBatteryOptimizationSettings(context)
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                "Tap Battery -> select Unrestricted (also enable Autostart if shown)"
+                                            )
+                                        }
                                     },
                                     onRestoreClearedFeed = viewModel::restoreClearedFeed,
                                     onSelectTheme = viewModel::setThemeId,

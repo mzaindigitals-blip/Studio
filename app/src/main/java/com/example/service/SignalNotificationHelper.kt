@@ -142,6 +142,8 @@ object SignalNotificationHelper {
             .setPriority(if (isSoundMuted) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_ALL)
+            .setDefaults(if (isSoundMuted) 0 else NotificationCompat.DEFAULT_LIGHTS)
             .setAutoCancel(true)
             .setSilent(isSoundMuted)
             .setContentIntent(createLaunchIntent(context))
@@ -188,6 +190,8 @@ object SignalNotificationHelper {
             .setPriority(if (isSoundMuted) NotificationCompat.PRIORITY_DEFAULT else NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_ALL)
+            .setDefaults(if (isSoundMuted) 0 else NotificationCompat.DEFAULT_LIGHTS)
             .setAutoCancel(true)
             .setSilent(isSoundMuted)
             .setContentIntent(createLaunchIntent(context))
@@ -286,15 +290,15 @@ object SignalNotificationHelper {
     }
 
     fun openBatteryOptimizationSettings(context: Context) {
-        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+        val appInfoIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.fromParts("package", context.packageName, null)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        runCatching { context.startActivity(intent) }.onFailure {
-            val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                data = Uri.fromParts("package", context.packageName, null)
+        runCatching { context.startActivity(appInfoIntent) }.onFailure {
+            val batteryListIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            runCatching { context.startActivity(fallback) }
+            runCatching { context.startActivity(batteryListIntent) }
         }
     }
 

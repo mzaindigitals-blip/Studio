@@ -6,6 +6,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -20,12 +22,14 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
@@ -37,6 +41,7 @@ import kotlinx.coroutines.launch
 class SignalMonitorService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var restHeartbeatJob: Job? = null
     private val networkGeneration = MutableStateFlow(0L)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -115,7 +120,14 @@ class SignalMonitorService : Service() {
             }
         }
         runCatching {
-            cm.registerDefaultNetworkCallback(callback)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(req, callback)
+            }
             networkCallback = callback
         }
     }
@@ -200,6 +212,7 @@ class SignalMonitorService : Service() {
                     }
                 }
                 .collectLatest { signals ->
+                    prefsStore.recordBackgroundSyncHeartbeat()
                     SignalAlertDispatcher.evaluateAndDispatch(
                         context = applicationContext,
                         prefsStore = prefsStore,
@@ -218,6 +231,42 @@ class SignalMonitorService : Service() {
                 }
             }
         }
+
+        if (restHeartbeatJob?.isActive != true) {
+            restHeartbeatJob = serviceScope.launch {
+                while (isActive) {
+                    delay(180_000L)
+                    runCatching {
+                        val prefs = prefsStore.readSnapshot()
+                        if (!prefs.backgroundAlertsEnabled) return@launch
+                        if (prefs.connectionMode == ConnectionMode.CUSTOM_RTDB &&
+                            prefs.customConfig.hasDatabaseUrl
+                        ) {
+                            customRepo.fetchRtdbSignalsOnce(
+                                databaseUrl = prefs.customConfig.databaseURL,
+                                limit = 20,
+                                useEtagCache = true
+                            ).onSuccess { signals ->
+                                prefsStore.recordBackgroundSyncHeartbeat()
+                                SignalAlertDispatcher.evaluateAndDispatch(
+                                    context = applicationContext,
+                                    prefsStore = prefsStore,
+                                    configKey = SignalAlertDispatcher.buildConfigKey(
+                                        prefs.connectionMode,
+                                        prefs.customConfig
+                                    ),
+                                    signals = signals,
+                                    canReceiveSignals = prefs.isAccessAllowedNow(),
+                                    mutedPairs = prefs.mutedPairs,
+                                    isSoundMuted = prefs.isSoundMuted,
+                                    postSystemNotifications = true
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -227,6 +276,7 @@ class SignalMonitorService : Service() {
             runCatching { cm?.unregisterNetworkCallback(cb) }
         }
         networkCallback = null
+        restHeartbeatJob?.cancel()
         monitorJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()

@@ -79,7 +79,7 @@ fun calculateTradeStats(
 
     for (signal in signals) {
         val status = signal.parsedStatus
-        if (status.isOpen) {
+        if (status == SignalStatus.ACTIVE) {
             activeCount++
         }
         val bucket = classifyDayBucket(signal.effectiveTimestampMillis(), nowMillis)
@@ -125,3 +125,7 @@ fun calculateTradeStats(
         activeCount = activeCount
     )
 }
+
+fun TradingSignal.shouldAppearInLiveFeed(): Boolean = parsedStatus == SignalStatus.ACTIVE
+
+fun TradingSignal.shouldAppearInHistoryResults(): Boolean = parsedStatus != SignalStatus.ACTIVE

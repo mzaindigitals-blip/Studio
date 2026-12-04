@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.content.Context
+import android.os.PowerManager
 import com.example.data.ConfigPreferencesStore
 import com.example.data.SoundAlertPlayer
 import com.example.model.ConnectionMode
@@ -95,18 +96,32 @@ object SignalAlertDispatcher {
         if (postSystemNotifications && context != null &&
             (delta.newlyArrived.isNotEmpty() || delta.statusChanged.isNotEmpty())
         ) {
-            delta.newlyArrived.forEach { sig ->
-                SignalNotificationHelper.showNewSignalNotification(context, sig, isSoundMuted)
-            }
-            delta.statusChanged.forEach { sig ->
-                SignalNotificationHelper.showStatusUpdateNotification(context, sig, sig.parsedStatus, isSoundMuted)
-            }
-            // Fallback audible chime ONLY if OEM/system stripped notification channel audio while ringer is normal
-            if (!isSoundMuted &&
-                !SignalNotificationHelper.isChannelSoundActive(context) &&
-                SignalNotificationHelper.isRingerNormal(context)
-            ) {
-                backgroundSoundPlayer.playSignalAlert()
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val wakeLock = runCatching {
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "DigitalVertex:AlertDispatch")?.apply {
+                    setReferenceCounted(false)
+                    acquire(6_000L)
+                }
+            }.getOrNull()
+
+            try {
+                delta.newlyArrived.forEach { sig ->
+                    SignalNotificationHelper.showNewSignalNotification(context, sig, isSoundMuted)
+                }
+                delta.statusChanged.forEach { sig ->
+                    SignalNotificationHelper.showStatusUpdateNotification(context, sig, sig.parsedStatus, isSoundMuted)
+                }
+                // Fallback audible chime ONLY if OEM/system stripped notification channel audio while ringer is normal
+                if (!isSoundMuted &&
+                    !SignalNotificationHelper.isChannelSoundActive(context) &&
+                    SignalNotificationHelper.isRingerNormal(context)
+                ) {
+                    backgroundSoundPlayer.playSignalAlert()
+                }
+            } finally {
+                runCatching {
+                    if (wakeLock?.isHeld == true) wakeLock.release()
+                }
             }
         }
 
